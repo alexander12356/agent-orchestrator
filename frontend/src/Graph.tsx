@@ -7,7 +7,8 @@ import { Avatar, QuestionIcon } from './components';
 import ArtifactEdge from './ArtifactEdge';
 import Inspector, { InspectorTab } from './Inspector';
 import RevisionWindow from './RevisionWindow';
-import { Agent, PiAgent, PiTask, Task, TokenUsage as Usage } from './types';
+import WorkerStatus from './WorkerStatus';
+import { Agent, PiAgent, PiTask, Task, TokenUsage as Usage, WorkerHealth } from './types';
 
 const titles = ['Тех. документация', 'Ревью документации', 'Реализация', 'Ревью реализации', 'PR · Человек'];
 const envs = ['VDS', 'VDS', 'Local Unity Worker', 'VDS', 'GitHub'];
@@ -101,7 +102,7 @@ function PiGraph({ task, pi }: { task: Task; pi: PiTask }) {
   </div>;
 }
 
-export default function Graph({ task, tasks, agents, reload, selectTask, notify }: { task: Task; tasks: Task[]; agents: Agent[]; reload: () => void; selectTask: (id: number) => void; notify: (message: string) => void }) {
+export default function Graph({ task, tasks, agents, reload, selectTask, notify, workerHealth }: { workerHealth?: WorkerHealth | null; task: Task; tasks: Task[]; agents: Agent[]; reload: () => void; selectTask: (id: number) => void; notify: (message: string) => void }) {
   const [selectedStage, setSelectedStage] = useState(Math.min(Math.max(task.current_stage, 1), 5));
   const [selectedEdge, setSelectedEdge] = useState('');
   const [revisionEdge, setRevisionEdge] = useState<{ source: number; target: number } | null>(null);
@@ -155,7 +156,7 @@ export default function Graph({ task, tasks, agents, reload, selectTask, notify 
     return result;
   }, [task, runs, selectedEdge, openArtifactEdge]);
   return <main className="flex h-[calc(100vh-65px)] flex-col">
-    <header className="flex items-center justify-between border-b border-slate-800 bg-slate-950/40 px-5 py-3"><div className="flex items-center gap-3"><GitPullRequest size={18} className="text-indigo-400"/><select className="!w-auto min-w-64 !border-0 !bg-transparent !py-1 text-sm font-medium" value={task.id} onChange={e => selectTask(Number(e.target.value))}>{tasks.map(t => <option key={t.id} value={t.id}>#{t.id} {t.title}</option>)}</select></div><div className="flex flex-wrap items-center justify-end gap-2">{task.pi_available && <button disabled={startingPi} onClick={startPi}>Запустить через Pi</button>}{!task.pi && <TokenUsage usage={task}/>}{!task.pi && !!task.token_budget_effective && <span className="badge badge-orange">Бюджет {fmtTokens(task.token_budget_effective)}</span>}</div></header>
+    <header className="flex items-center justify-between border-b border-slate-800 bg-slate-950/40 px-5 py-3"><div className="flex items-center gap-3"><GitPullRequest size={18} className="text-indigo-400"/><select className="!w-auto min-w-64 !border-0 !bg-transparent !py-1 text-sm font-medium" value={task.id} onChange={e => selectTask(Number(e.target.value))}>{tasks.map(t => <option key={t.id} value={t.id}>#{t.id} {t.title}</option>)}</select></div><div className="flex flex-wrap items-center justify-end gap-2">{(task.execution_mode === 'pi' || task.pi_available) && <WorkerStatus mode="pi" online={workerHealth?.pi_worker_online}/>}{task.pi_available && <button disabled={startingPi} onClick={startPi}>Запустить через Pi</button>}{!task.pi && <TokenUsage usage={task}/>}{!task.pi && !!task.token_budget_effective && <span className="badge badge-orange">Бюджет {fmtTokens(task.token_budget_effective)}</span>}</div></header>
     {task.pi ? <PiGraph task={task} pi={task.pi}/> : <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,7fr)_minmax(330px,3fr)]">
       <div className="relative min-h-[400px] border-r border-slate-800"><ReactFlow key={task.id} nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView minZoom={.25} maxZoom={1.5} nodesDraggable={false} nodesConnectable={false} onNodeClick={(_, node) => { setSelectedStage(Number(node.id)); setSelectedEdge(''); setInspectorTab('stage'); }} onEdgeClick={(_, edge) => openArtifactEdge(edge.id, Number(edge.source), Number(edge.target))} colorMode="dark"><Background color="#1c2940" gap={24}/><Controls/></ReactFlow></div>
       <aside className="scrollbar min-h-0 overflow-y-auto bg-[#0d1524]"><Inspector key={task.id} task={task} stage={selectedStage} tab={inspectorTab} onTabChange={setInspectorTab} reload={reload} notify={notify}/></aside>

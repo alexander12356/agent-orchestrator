@@ -172,8 +172,12 @@ def validate_agent_assignments(conn: Any, assignments: dict[int, int]) -> None:
 
 
 @app.get("/api/health")
-def health() -> dict[str, Any]:
-    return {"ok": True, "worker_online": hub.online}
+async def health() -> dict[str, bool]:
+    return {
+        "ok": True,
+        "worker_online": hub.online,  # Legacy socket; keep the existing API contract.
+        "pi_worker_online": pi_worker_transport.socket is not None and pi_worker_transport.guarded,
+    }
 
 
 @app.get("/api/agents")

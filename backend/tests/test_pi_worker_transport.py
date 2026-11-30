@@ -93,3 +93,26 @@ def test_timeout_releases_only_on_terminal_or_disconnect():
         assert transport.pending is None
 
     asyncio.run(scenario())
+
+
+def test_health_reports_legacy_and_guarded_pi_independently(client):
+    headers = {"Authorization": f"Bearer {settings.worker_token}"}
+
+    def check(legacy, pi):
+        assert client.get("/api/health").json() == {
+            "ok": True, "worker_online": legacy, "pi_worker_online": pi,
+        }
+
+    check(False, False)
+    with client.websocket_connect("/ws/worker/pi-v1", headers=headers, subprotocols=[SUBPROTOCOL]):
+        check(False, False)  # Old Pi clients cannot run the guarded route.
+    with client.websocket_connect("/ws/worker", headers=headers):
+        check(True, False)
+        with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL],
+                                      headers={**headers, "X-Pi-Worker-Guard": "1"}):
+            check(True, True)
+        check(True, False)
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL],
+                                  headers={**headers, "X-Pi-Worker-Guard": "1"}):
+        check(False, True)
+    check(False, False)
