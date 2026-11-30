@@ -12,6 +12,7 @@ import signal
 import sys
 import tempfile
 from contextlib import contextmanager, suppress
+from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable
@@ -21,6 +22,11 @@ import websockets
 
 # The worker can be started directly as a script from any working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backend.app.pi_worker_protocol import (
+    RESULT as PI_RESULT, ROSTER as PI_ROSTER, SHA as PI_SHA, SUBPROTOCOL as PI_SUBPROTOCOL,
+    correlation, github_repository, valid_assignment,
+)
+from pi_adapter import PiConfig, run_pi
 from backend.app.progress import progress_prompt
 from backend.app.runner import cli_session_id, resume_command, valid_session_id
 from backend.app.usage import FIELDS, extract_usage, recent_kimi_session, recent_kimi_usage, zcode_usage
@@ -223,6 +229,7 @@ class UnityWorker:
         self.repo = Path(args.repo).resolve()
         self.worktrees = Path(args.worktrees).resolve()
         self.unity = args.unity
+        self.pi_config = getattr(args, "pi_config", None)
         self.websocket: Any = None
         self.stopping = False
         self.unity_queue = asyncio.Lock()
@@ -308,10 +315,10 @@ class UnityWorker:
                 else:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def unity_command(self, path: Path) -> list[str]:
+    def unity_command(self, path: Path, log_path: Path | None = None) -> list[str]:
         return [
             self.unity, "-batchmode", "-quit", "-projectPath", windows_path(path),
-            "-logFile", windows_path(path / "unity-build.log"),
+            "-logFile", windows_path(log_path or path / "unity-build.log"),
         ]
 
     async def run_unity(self, path: Path, task_id: int) -> str:
@@ -856,6 +863,182 @@ class UnityWorker:
             await self.checked(["git", "branch", "-D", branch], self.repo)
         (self.worktrees / f".task-{task_id}-publication.json").unlink(missing_ok=True)
 
+    async def check_pi_origin(self, path: Path, guard: dict) -> None:
+        for flags in (["--all"], ["--push", "--all"]):
+            urls = (await self.checked(["git", "remote", "get-url", *flags, "origin"], path)).splitlines()
+            if len(urls) != 1 or github_repository(urls[0]) != guard["repo"]:
+                raise RuntimeError("Pi Worker origin does not match the task repository")
+
+    async def prepare_pi_worktree(self, message: dict[str, Any]) -> tuple[Path, str]:
+        branch = message["branch_name"]
+        ref = f"refs/heads/{branch}"
+        remote = await self.checked(["git", "ls-remote", "--heads", "origin", ref], self.repo)
+        await self.checked(["git", "fetch", "origin", ref if remote.strip() else "refs/heads/main"], self.repo)
+        base = (await self.checked(["git", "rev-parse", "FETCH_HEAD"], self.repo)).strip()
+        guard = message.get("guard")
+        if guard and (base != guard["base"] or bool(remote.strip()) != guard["branch_exists"]):
+            raise RuntimeError("Pi Worker base changed before assignment")
+        path = self.worktrees / f"pi-task-{message['task_id']}"
+        if not path.exists():
+            # Never delete/reset an existing branch to make room for a Pi run.
+            await self.checked(["git", "worktree", "add", "-b", branch, str(path), base], self.repo)
+        await self.check_pi_checkout(path, ref, base)
+        if not (path / ".git").is_file():
+            raise RuntimeError("Pi checkout is not a linked worktree")
+        common_dir = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+        expected_repo = Path((await self.checked(common_dir, self.repo)).strip()).resolve()
+        actual_repo = Path((await self.checked(common_dir, path)).strip()).resolve()
+        if actual_repo != expected_repo:
+            raise RuntimeError("Pi worktree belongs to another repository")
+        if (await self.checked(["git", "status", "--porcelain"], path)).strip():
+            raise RuntimeError("Pi worktree is dirty; reconcile before continuing")
+        await self.prepare_library(path)
+        return path, base
+
+    async def check_pi_checkout(self, path: Path, ref: str, head: str) -> None:
+        root, branch = (await self.checked(
+            ["git", "rev-parse", "--show-toplevel", "--symbolic-full-name", "HEAD"], path,
+        )).splitlines()
+        actual = (await self.checked(["git", "rev-parse", "HEAD"], path)).strip()
+        if Path(root).resolve() != path or branch != ref or actual != head:
+            raise RuntimeError("Pi checkout does not match the expected branch and commit")
+
+    async def assign_pi(self, message: dict[str, Any]) -> None:
+        if not valid_assignment(message) or self.pi_config is None:
+            return
+        ids = correlation(message)
+        run_id, task_id = ids["run_id"], ids["task_id"]
+        directory = self.worktrees / ".pi-runs"
+        journal = directory / f"{run_id}.json"
+        reply = {"type": PI_RESULT, **ids}
+        roster: asyncio.Queue = asyncio.Queue(maxsize=1)
+
+        def on_roster(agents):
+            if roster.full():
+                roster.get_nowait()
+            roster.put_nowait([asdict(agent) for agent in agents])
+
+        async def publish_roster():
+            while True:
+                await self.send({"type": PI_ROSTER, **ids, "active_agents": await roster.get()})
+
+        def record(data):
+            temp = journal.with_suffix(".tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            temp.replace(journal)
+
+        guard = message.get("guard")
+        entry = {**ids, "branch_name": message["branch_name"]}
+        if guard:
+            entry["guard"] = guard
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with journal.open("x", encoding="utf-8") as stream:
+                json.dump({**entry, "status": "started"}, stream)
+        except OSError:
+            await self.send({**reply, "status": "uncertain", "error": "Run journal exists or is unavailable"})
+            return
+
+        phase = "prepare"
+        sha = None
+        try:
+            if not self.unity:
+                raise RuntimeError("Unity Editor is required")
+            if guard:
+                await self.check_pi_origin(self.repo, guard)
+            path, base = await self.prepare_pi_worktree(message)
+            ref = f"refs/heads/{message['branch_name']}"
+            phase = "pi"
+            prompt = (
+                "Implement only the approved plan in this Unity checkout. Address review notes. "
+                "Do not commit, push, switch branches, or create a PR. Wait for all subagents. "
+                "Return a short implementation summary.\n\n"
+                f"Approved plan:\n{message['approved_plan']}\n\nReview notes:\n{message['review_notes']}"
+            )
+            publisher = asyncio.create_task(publish_roster())
+            try:
+                result = await run_pi(path, prompt, config=self.pi_config, on_active_agents=on_roster)
+            finally:
+                publisher.cancel()
+                await asyncio.gather(publisher, return_exceptions=True)
+                await self.send({"type": PI_ROSTER, **ids, "active_agents": []})
+            if (result.disposition != "started" or result.error or result.stop_reason != "stop"
+                    or result.active_agents or not result.text.strip()):
+                raise RuntimeError("Pi did not complete implementation")
+            await self.check_pi_checkout(path, ref, base)
+            phase = "unity"
+            log_path = directory / f"{run_id}-unity.log"
+            async with self.unity_queue:
+                with self.unity_mutex():
+                    code, _ = await self.execute(self.unity_command(path, log_path))
+            if code:
+                raise UnityCompilationError("Unity batchmode failed")
+            await self.check_pi_checkout(path, ref, base)
+            phase = "commit"
+            if (await self.checked(["git", "status", "--porcelain"], path)).strip():
+                await self.checked(["git", "add", "-A"], path)
+                await self.checked(["git", "commit", "-m", f"feat: implement task {task_id}"], path)
+            sha = (await self.checked(["git", "rev-parse", "HEAD"], path)).strip()
+            if not PI_SHA.fullmatch(sha):
+                raise RuntimeError("Invalid commit SHA")
+            lease = []
+            if guard:
+                if message["review_notes"] and sha == base:
+                    raise RuntimeError("Revision did not produce a new commit")
+                await self.check_pi_origin(path, guard)
+                await self.checked(["git", "merge-base", "--is-ancestor", base, sha], path)
+                if not guard["branch_exists"]:
+                    main = (await self.checked(["git", "ls-remote", "--heads", "origin", "refs/heads/main"], path)).split()
+                    if not main or main[0] != base:
+                        raise RuntimeError("Main changed during the first assignment")
+                lease = [f"--force-with-lease={ref}:{base if guard['branch_exists'] else ''}"]
+            phase = "push"
+            record({**entry, "status": "pushing", "sha": sha})
+            await self.checked(["git", "push", *lease, "origin", f"{sha}:{ref}"], path)
+            outcome = {"status": "completed", "sha": sha, "summary": result.text,
+                       "unity": "Unity batchmode completed successfully."}
+        except Exception:
+            # Don't expose local Pi/Git diagnostics (which can contain credentials).
+            outcome = {"status": "uncertain" if phase == "push" else "failed", "error": f"Pi Unity phase failed: {phase}"}
+            if phase == "push":
+                outcome["sha"] = sha
+        try:
+            record({**entry, **outcome})
+        except OSError:
+            outcome = {"status": "uncertain", "error": "Could not persist Pi Unity outcome"}
+        await self.send({**reply, **outcome})
+
+    async def connect_pi(self) -> None:
+        url = self.server.rstrip("/") + "/pi-v1"
+        async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {self.token}",
+                                                              "X-Pi-Worker-Guard": "1"},
+                                      subprotocols=[PI_SUBPROTOCOL], ping_interval=20) as websocket:
+            if websocket.subprotocol != PI_SUBPROTOCOL:
+                return
+            self.websocket = websocket
+            job = None
+            active_ids = None
+            try:
+                async for raw in websocket:
+                    message = json.loads(raw)
+                    if not valid_assignment(message):
+                        continue
+                    ids = correlation(message)
+                    if job is not None:
+                        if not job.done():
+                            if ids != active_ids:
+                                await self.send({"type": PI_RESULT, **ids, "status": "uncertain",
+                                                 "error": "Pi Unity Worker already has an active assignment"})
+                            continue
+                        await asyncio.gather(job, return_exceptions=True)
+                    active_ids = ids
+                    job = asyncio.create_task(self.assign_pi(message))
+            finally:
+                self.websocket = None
+                if job is not None:
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+
     async def heartbeat(self) -> None:
         while True:
             await asyncio.sleep(10)
@@ -899,7 +1082,7 @@ class UnityWorker:
     async def run(self) -> None:
         while not self.stopping:
             try:
-                await self.connect()
+                await (self.connect_pi() if self.pi_config else self.connect())
             except (OSError, websockets.WebSocketException) as exc:
                 print(f"Подключение потеряно: {exc}; повтор через 5 секунд")
             if not self.stopping:
@@ -914,7 +1097,18 @@ def main() -> None:
     parser.add_argument("--worktrees", default=os.getenv("UNITY_WORKTREES", "./worktrees"))
     parser.add_argument("--library", default=os.getenv("UNITY_REFERENCE_LIBRARY"))
     parser.add_argument("--unity", default=os.getenv("UNITY_EDITOR"))
+    parser.add_argument("--pi-command-json", help='Enable Pi-only mode with a local JSON argv, e.g. ["pi"]')
     args = parser.parse_args()
+    if args.pi_command_json is not None:
+        try:
+            argv = json.loads(args.pi_command_json)
+            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) and arg for arg in argv):
+                raise ValueError
+        except ValueError:
+            parser.error("--pi-command-json must be a non-empty JSON array of strings")
+        if not args.unity:
+            parser.error("Pi mode requires --unity or UNITY_EDITOR")
+        args.pi_config = PiConfig(command=tuple(argv))
     worker = UnityWorker(args)
     try:
         asyncio.run(worker.run())

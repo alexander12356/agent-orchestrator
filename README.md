@@ -19,7 +19,7 @@ python -m venv .venv
 # Windows Git Bash: source .venv/Scripts/activate
 pip install -r backend/requirements.txt
 cd frontend && npm install && npm run build && cd ..
-uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
+PYTHONPATH=. uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
 ```
 
 Откройте `http://localhost:8000`. Сначала создайте ботов на вкладке «Настройки», затем задачу и назначьте ботов на нужные этапы. Если бот не указан, выполнение на этом этапе не начнётся.
@@ -161,3 +161,7 @@ PYTHONPATH=backend pytest backend/tests
 pytest worker/test_worker.py
 cd frontend && npm test && npm run build
 ```
+
+### Опциональный маршрут Pi
+
+[Настройка Pi, запуск задачи и восстановление после сбоя](pi_adapter/WORKFLOW.md).

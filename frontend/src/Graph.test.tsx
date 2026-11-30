@@ -102,3 +102,24 @@ it('shows a question on the task and only on the stage awaiting an answer', () =
   expect(screen.getByText('Ожидание merge').closest('.react-flow__node')).toHaveAttribute('data-id', '5');
   expect(container.querySelector('.lucide-loader-circle')).not.toBeInTheDocument();
 });
+
+it('shows task-bound Pi status and both rosters, clearing them when the operation ends', () => {
+  const task: Task = {
+    id: 1, title: 'Pi task', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-1', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-26T00:00:00Z',
+    pi: { phase: 'submitted', server_agents: [{ id: 'srv-1', type: 'planner' }],
+      worker_agents: [{ id: 'unity-1', type: 'worker', parent_id: 'unity-parent' }] },
+  };
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+  expect(screen.getByRole('status')).toHaveTextContent('Выполнение на Unity Worker');
+  expect(screen.getByText('planner · srv-1')).toBeInTheDocument();
+  expect(screen.getByText('worker · unity-1 ← unity-parent')).toBeInTheDocument();
+  expect(screen.queryByText('Ревью документации')).not.toBeInTheDocument();
+  rerender(<Graph {...props} task={{ ...task, status: 'needs_human', hold_reason: 'Push uncertain',
+    pi: { phase: 'operator', server_agents: [], worker_agents: [] } }}/>);
+  expect(screen.getByRole('status')).toHaveTextContent('Ожидание оператора');
+  expect(screen.queryByText(/srv-1|unity-1/)).not.toBeInTheDocument();
+  expect(screen.getAllByText('Нет активных субагентов')).toHaveLength(2);
+});

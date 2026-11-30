@@ -1,0 +1,232 @@
+"""One-prompt Pi RPC adapter shared by the server and local worker."""
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Awaitable, Callable, Mapping
+
+
+class PiError(RuntimeError):
+    """Process or RPC protocol failure (as opposed to a model result)."""
+
+
+@dataclass(frozen=True)
+class ActiveAgent:
+    id: str
+    type: str
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PiResult:
+    disposition: str
+    text: str
+    stop_reason: str | None
+    error: str | None
+    # None means no roster was reported; () means available but empty.
+    active_agents: tuple[ActiveAgent, ...] | None
+
+
+@dataclass(frozen=True)
+class PiConfig:
+    command: tuple[str, ...] = ("pi",)
+    aliases: Mapping[str, str] = field(
+        default_factory=lambda: {"balanced": "openai-codex/gpt-6.2-sol"}
+    )
+    default_alias: str = "balanced"
+    timeout: float = 900
+    shutdown_timeout: float = 5
+    subagent_status: bool = True
+
+
+_STATUS_KEY = "orchestrator.subagents.v1"
+_BRIDGE = Path(__file__).resolve().with_name("subagent_status.ts")
+_UNITY_TOOL = Path(__file__).resolve().with_name("unity_tool.ts")
+_UNITY_REQUEST = "orchestrator.unity.run.v1"
+
+
+async def run_pi(
+    checkout: str | Path,
+    prompt: str,
+    *,
+    config: PiConfig | None = None,
+    alias: str | None = None,
+    on_active_agents: Callable[[tuple[ActiveAgent, ...]], None] | None = None,
+    on_unity_request: Callable[[], Awaitable[str]] | None = None,
+) -> PiResult:
+    """Run in a trusted checkout. Roster callbacks are synchronous and must not block."""
+    config = config or PiConfig()
+    selected = config.default_alias if alias is None else alias
+    model = config.aliases.get(selected)
+    if not model:
+        raise ValueError(f"Unknown Pi model alias: {selected!r}")
+    if not config.command or config.timeout <= 0 or config.shutdown_timeout <= 0:
+        raise ValueError("Pi command and positive deadlines are required")
+    args = [*config.command, "--mode", "rpc", "--no-session", "--model", model]
+    if config.subagent_status:
+        args.extend(("--extension", str(_BRIDGE)))
+    if on_unity_request is not None:
+        args.extend(("--extension", str(_UNITY_TOOL)))
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args, cwd=Path(checkout).resolve(strict=True),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
+        )
+    except OSError as exc:
+        raise PiError(f"Cannot start Pi: {exc}") from exc
+    stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
+    assert stdin is not None and stdout is not None and stderr is not None
+    diagnostics = bytearray()
+    roster: tuple[ActiveAgent, ...] | None = None
+
+    async def read_stderr():
+        while chunk := await stderr.read(4096):
+            diagnostics.extend(chunk)
+            del diagnostics[:-8192]
+
+    async def send(record):
+        stdin.write(json.dumps(record).encode("utf-8") + b"\n")
+        await stdin.drain()
+
+    tool_request: asyncio.Task | None = None
+
+    async def reply_to_tool(request_id: str):
+        assert on_unity_request is not None
+        value = await on_unity_request()
+        await send({"type": "extension_ui_response", "id": request_id, "value": value})
+
+    async def read():
+        nonlocal roster, tool_request
+        try:
+            line = await stdout.readline()
+            if not line:
+                raise PiError("Pi closed stdout before completing RPC")
+            record = json.loads(line.decode("utf-8"))
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                raise ValueError("Expected a typed JSON object")
+        except ValueError as exc:
+            raise PiError("Invalid Pi RPC record") from exc
+        if record["type"] == "extension_ui_request":
+            method = record.get("method")
+            if (on_unity_request is not None and tool_request is None and method == "input"
+                    and record.get("title") == _UNITY_REQUEST and isinstance(record.get("id"), str)):
+                tool_request = asyncio.create_task(reply_to_tool(record["id"]))
+            elif method in ("select", "confirm", "input", "editor"):
+                # Headless clients must not auto-approve trust or other dialogs.
+                await send({"type": "extension_ui_response", "id": record["id"], "cancelled": True})
+            if method == "setStatus" and record.get("statusKey") == _STATUS_KEY:
+                try:
+                    rows = json.loads(record["statusText"])
+                    if not isinstance(rows, list):
+                        raise ValueError("Expected roster array")
+                    roster = tuple(ActiveAgent(row["id"], row["type"], row.get("parentAgentId")) for row in rows)
+                    if any(not isinstance(agent.id, str) or not isinstance(agent.type, str)
+                           or (agent.parent_id is not None and not isinstance(agent.parent_id, str))
+                           for agent in roster):
+                        raise ValueError("Invalid agent fields")
+                except (AttributeError, TypeError, KeyError, ValueError) as exc:
+                    raise PiError("Invalid Pi subagent roster") from exc
+                if on_active_agents is not None:
+                    on_active_agents(roster)
+        return record
+
+    def response(record, command):
+        if record.get("command") != command or record.get("success") is not True:
+            raise PiError(f"Pi {command} failed: {record.get('error', 'invalid response')}")
+        data = record.get("data")
+        if not isinstance(data, dict):
+            raise PiError(f"Pi {command} returned invalid data")
+        return data
+
+    async def exchange():
+        await send({"id": "prompt", "type": "prompt", "message": prompt})
+        disposition = None
+        settled = None
+        # Events can arrive before the prompt acknowledgement.
+        while disposition is None or (disposition == "started" and settled is None):
+            record = await read()
+            if record["type"] == "response" and record.get("id") == "prompt":
+                disposition = response(record, "prompt").get("disposition")
+                if disposition not in ("started", "handled"):
+                    raise PiError(f"Unexpected disposition for a fresh Pi session: {disposition!r}")
+            elif record["type"] == "agent_settled":
+                settled = record
+        if disposition == "handled":
+            return PiResult(disposition, "", None, None, roster)
+
+        await send({"id": "messages", "type": "get_messages"})
+        while True:
+            record = await read()
+            if record["type"] == "response" and record.get("id") == "messages":
+                messages = response(record, "get_messages").get("messages")
+                break
+        if not isinstance(messages, list) or not all(isinstance(msg, dict) for msg in messages):
+            raise PiError("Invalid Pi conversation messages")
+        final = next((msg for msg in reversed(messages) if msg.get("role") == "assistant"), {})
+        content = final.get("content", [])
+        if not isinstance(content, list) or not all(isinstance(part, dict) for part in content):
+            raise PiError("Invalid Pi assistant content")
+        text = "".join(part["text"] for part in content
+                       if part.get("type") == "text" and isinstance(part.get("text"), str))
+        reason = "aborted" if settled.get("aborted") else final.get("stopReason")
+        error = final.get("errorMessage")
+        if any(value is not None and not isinstance(value, str) for value in (reason, error)):
+            raise PiError("Invalid Pi assistant stop reason or error")
+        return PiResult(disposition, text, reason, error, roster)
+
+    async def drain_stdout():
+        while await stdout.read(65536):
+            pass
+
+    async def shutdown():
+        if tool_request is not None:
+            tool_request.cancel()
+            await asyncio.gather(tool_request, return_exceptions=True)
+        stdin.close()
+
+        async def drain_and_wait():
+            await drain_stdout()
+            await stderr_task
+            return await process.wait()
+
+        drain_task = asyncio.create_task(drain_and_wait())
+        try:
+            return await asyncio.wait_for(asyncio.shield(drain_task), config.shutdown_timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(asyncio.shield(drain_task), config.shutdown_timeout)
+            except asyncio.TimeoutError:
+                pass  # A descendant can still hold an inherited pipe open.
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise PiError("Pi did not shut down after stdin closed") from None
+        finally:
+            drain_task.cancel()
+            stderr_task.cancel()
+            await asyncio.gather(drain_task, stderr_task, return_exceptions=True)
+
+    stderr_task = asyncio.create_task(read_stderr())
+    try:
+        result = await asyncio.wait_for(exchange(), config.timeout)
+    except (Exception, asyncio.CancelledError) as exc:
+        try:
+            await shutdown()
+        except PiError:
+            pass  # Keep the original failure.
+        suffix = diagnostics.decode("utf-8", errors="replace").strip()
+        if isinstance(exc, asyncio.TimeoutError):
+            raise PiError(f"Pi RPC deadline exceeded ({config.timeout}s)") from exc
+        if isinstance(exc, (PiError, OSError)):
+            raise PiError(f"{exc}\n{suffix}" if suffix else str(exc)) from exc
+        raise
+    code = await shutdown()
+    if code != 0:
+        raise PiError(f"Pi exited with code {code}: {diagnostics.decode('utf-8', errors='replace').strip()}")
+    return result

@@ -1,0 +1,95 @@
+import asyncio
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from app.config import settings
+from app.main import dispatcher
+from app.pi_worker_protocol import ASSIGN, RESULT, ROSTER, SUBPROTOCOL, correlation
+from app.pi_worker_transport import PiWorkerTransport, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
+from app.worker_hub import hub
+
+
+def args():
+    return dict(run_id=uuid4().hex, task_id=31, branch_name="Agent-Orchestrator/task-31",
+                approved_plan="approved", review_notes="review")
+
+
+def test_pi_and_legacy_sockets_are_isolated(client, monkeypatch):
+    completed = AsyncMock()
+    monkeypatch.setattr(dispatcher, "worker_completed", completed)
+    headers = {"Authorization": f"Bearer {settings.worker_token}"}
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/worker/pi-v1", headers=headers):
+            pytest.fail("accepted an incompatible worker")
+    with client.websocket_connect("/ws/worker", headers=headers) as legacy:
+        with pytest.raises(PiWorkerUnavailable):
+            client.portal.start_task_soon(lambda: pi_worker_transport.run(**args())).result(2)
+        with client.websocket_connect("/ws/worker/pi-v1", headers=headers, subprotocols=[SUBPROTOCOL]) as pi:
+            assert pi.accepted_subprotocol == SUBPROTOCOL
+            call = args()
+            result = client.portal.start_task_soon(lambda: pi_worker_transport.run(**call))
+            request = pi.receive_json()
+            assert request == {**call, "type": ASSIGN, "version": 1, "request_id": request["request_id"]}
+            ids = correlation(request)
+            # The Pi socket must never dispatch legacy events, even if sent with matching IDs.
+            pi.send_json({**ids, "type": "TASK_COMPLETED"})
+            pi.send_json({**ids, "type": RESULT, "request_id": uuid4().hex,
+                          "status": "completed", "sha": "b" * 40, "summary": "wrong", "unity": "ok"})
+            pi.send_json({**ids, "type": RESULT, "status": "completed", "sha": "a" * 40,
+                          "summary": "done", "unity": "ok"})
+            assert result.result(2)["sha"] == "a" * 40
+            completed.assert_not_awaited()
+            assert client.portal.call(hub.send, {"type": "ASSIGN_TASK", "task_id": 31})
+            assert legacy.receive_json()["type"] == "ASSIGN_TASK"
+            legacy.send_json({"type": "TASK_COMPLETED", "task_id": 31, "run_id": 1})
+            legacy.send_json({"type": "HEARTBEAT"})
+            assert legacy.receive_json()["type"] == "HEARTBEAT"
+            completed.assert_awaited_once_with({"type": "TASK_COMPLETED", "task_id": 31, "run_id": 1})
+
+
+def test_roster_disconnect_and_no_redispatch():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        roster = [{"id": "agent", "type": "worker", "parent_id": None}]
+        transport.receive(AsyncMock(), {**ids, "type": ROSTER, "active_agents": roster})
+        assert not transport.active_agents
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": roster})
+        assert transport.active_agents[call["run_id"]] == roster
+        transport.detach(socket)
+        with pytest.raises(PiWorkerUncertain):
+            await task
+        assert not transport.active_agents
+        assert transport.attach(AsyncMock())
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**call)
+        socket.send_json.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_timeout_releases_only_on_terminal_or_disconnect():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**args(), timeout=0.01)
+        with pytest.raises(PiWorkerUnavailable):
+            await transport.run(**args())
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": []})
+        assert not transport.active_agents
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await asyncio.sleep(0)
+        assert transport.pending is None
+
+    asyncio.run(scenario())

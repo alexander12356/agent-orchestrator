@@ -9,6 +9,7 @@ import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any
 from urllib.parse import urlencode
 
@@ -25,9 +26,13 @@ from .dispatcher import dispatcher, limits, paused_artifacts, task_dir
 from .documentation_usage import documentation_usage
 from .events import bus
 from . import pricing
-from .schemas import AgentCreate, AgentUpdate, IntegrationSettings, ManualMerge, TaskCreate, TaskUpdate, TrackerAnswer
+from .schemas import AgentCreate, AgentUpdate, IntegrationSettings, ManualMerge, PiResume, TaskCreate, TaskUpdate, TrackerAnswer
 from .tracker import BOT_PREFIXES, YougileError, ensure_webhook, fetch_chat_message, fetch_import_tasks, integration_settings, sync_yougile_moves_forever, test_connection
 from .worker_hub import hub
+from .pi_route import pi_workflow, pin
+from .pi_worker_protocol import SUBPROTOCOL
+from .pi_worker_transport import pi_worker_transport
+from .repo import RepoError
 
 
 async def load_initial_prices() -> None:
@@ -41,11 +46,17 @@ async def load_initial_prices() -> None:
 async def lifespan(app: FastAPI):
     init_db()
     dispatcher.recover()
+    pi_workflow.recover()
+    pi_poll = asyncio.create_task(pi_workflow.poll()) if settings.pi_enabled else None
     sync = asyncio.create_task(sync_yougile_moves_forever())
     prices = asyncio.create_task(load_initial_prices())
     try:
         yield
     finally:
+        if pi_poll:
+            pi_poll.cancel()
+            await asyncio.gather(pi_poll, return_exceptions=True)
+        await pi_workflow.shutdown()
         for task in list(dispatcher.pending):
             task.cancel()
         sync.cancel()
@@ -77,6 +88,12 @@ def task_view(task: dict[str, Any], conn: Any, default_budget: int = 0) -> dict[
         (task["id"],),
     ).fetchall()
     task["dependencies"] = [dict(row) for row in dependencies]
+    pi = pi_workflow.view(conn, task["id"])
+    if pi is not None:
+        task["execution_mode"] = "pi"
+        task["pi"] = pi
+    elif settings.pi_enabled and task["status"] == "open":
+        task["pi_available"] = True
     agent_id = task["stage_agents"].get(task["current_stage"]) if task["status"] != "open" else None
     task["current_agent"] = decode_agent(conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()) if agent_id else None
     task.update(token_summary(conn, task["id"]))
@@ -84,6 +101,46 @@ def task_view(task: dict[str, Any], conn: Any, default_budget: int = 0) -> dict[
     # The budget the dispatcher enforces: the task's own, else the shared one.
     task["token_budget_effective"] = int(task["token_budget"]) if task.get("token_budget") is not None else default_budget
     return task
+
+
+def require_legacy(task_id: int, conn=None) -> None:
+    if conn is None:
+        with connect() as conn:
+            require_legacy(task_id, conn)
+    elif conn.execute("SELECT 1 FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone():
+        raise HTTPException(409, "Task is pinned to Pi; legacy operation is unavailable")
+
+
+@app.post("/api/tasks/{task_id}/pi/start", status_code=202)
+async def start_pi_task(task_id: int) -> dict[str, bool]:
+    repo = integration_settings().get("repository_url", "").strip()
+    with transaction() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "Task not found")
+        require_legacy(task_id, conn)
+        if task["status"] != "open" or conn.execute("SELECT 1 FROM stage_runs WHERE task_id=?", (task_id,)).fetchone():
+            raise HTTPException(409, "Pi opt-in requires an unstarted task")
+        try:
+            pin(conn, task, (task["repository_url"] or "").strip() or repo)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    pi_workflow.schedule()
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/pi/resume", status_code=202)
+async def resume_pi_task(task_id: int, data: PiResume) -> dict[str, bool]:
+    get_task(task_id)
+    try:
+        await pi_workflow.resume(task_id, **data.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except YougileError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except (RepoError, TimeoutExpired) as exc:
+        raise HTTPException(409, "Could not verify the remote branch for Pi resume") from exc
+    return {"ok": True}
 
 
 def validate_dependencies(conn: Any, task_id: int, dependencies: list[int]) -> None:
@@ -185,6 +242,8 @@ def list_tasks() -> list[dict[str, Any]]:
 @app.post("/api/tasks", status_code=201)
 async def create_task(data: TaskCreate) -> dict[str, Any]:
     default_budget = limits()["task_token_budget"]
+    pi = data.execution_mode == "pi"
+    repo = data.repository_url.strip() or (integration_settings().get("repository_url", "").strip() if pi else "")
     with transaction() as conn:
         validate_dependencies(conn, -1, data.dependencies)
         validate_agent_assignments(conn, data.stage_agents)
@@ -203,10 +262,19 @@ async def create_task(data: TaskCreate) -> dict[str, Any]:
         for dependency in data.dependencies:
             conn.execute("INSERT INTO task_dependencies VALUES (?, ?)", (task_id, dependency))
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if pi:
+            try:
+                pin(conn, row, repo)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         task = task_view(decode_task(row), conn, default_budget)
     directory = task_dir(task_id)
     (directory / "00_task.md").write_text(f"# {data.title}\n\n{data.description}", encoding="utf-8")
-    await dispatcher.start(task_id)
+    if pi:
+        pi_workflow.schedule()
+    else:
+        await dispatcher.start(task_id)
     return task
 
 
@@ -234,6 +302,7 @@ def update_task(task_id: int, data: TaskUpdate) -> dict[str, Any]:
     get_task(task_id)
     default_budget = limits()["task_token_budget"]
     with transaction() as conn:
+        require_legacy(task_id, conn)
         validate_dependencies(conn, task_id, data.dependencies)
         validate_agent_assignments(conn, data.stage_agents)
         assignments = {str(k): v for k, v in data.stage_agents.items()}
@@ -254,7 +323,8 @@ def update_task(task_id: int, data: TaskUpdate) -> dict[str, Any]:
 @app.delete("/api/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int) -> None:
     get_task(task_id)
-    with connect() as conn:
+    with transaction() as conn:
+        require_legacy(task_id, conn)
         conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
     shutil.rmtree(settings.storage_dir / "tasks" / str(task_id), ignore_errors=True)
 
@@ -281,6 +351,12 @@ def artifact(task_id: int, name: str) -> PlainTextResponse:
 
 @app.post("/api/tasks/{task_id}/answer", status_code=202)
 async def answer(task_id: int, data: TrackerAnswer) -> dict[str, bool]:
+    with connect() as conn:
+        pi = pi_workflow.view(conn, task_id)
+    if pi is not None:
+        if not pi_workflow.accept_answer(task_id, data.answer):
+            raise HTTPException(409, "Pi task is not waiting for an answer")
+        return {"ok": True}
     try:
         await dispatcher.answer(task_id, data.answer)
     except ValueError as exc:
@@ -290,6 +366,7 @@ async def answer(task_id: int, data: TrackerAnswer) -> dict[str, bool]:
 
 @app.post("/api/tasks/{task_id}/start", status_code=202)
 async def start_task(task_id: int, stage: int | None = None, pipeline: bool = False) -> dict[str, bool]:
+    require_legacy(task_id)
     get_task(task_id)
     if stage is not None and (stage not in (1, 2, 3, 4) or pipeline):
         raise HTTPException(400, "Укажите этап от 1 до 4 для одиночного запуска")
@@ -302,6 +379,7 @@ async def start_task(task_id: int, stage: int | None = None, pipeline: bool = Fa
 
 @app.post("/api/tasks/{task_id}/restart", status_code=202)
 async def restart(task_id: int, stage: int) -> dict[str, bool]:
+    require_legacy(task_id)
     get_task(task_id)
     if stage not in (1, 2, 3, 4):
         raise HTTPException(400, "Некорректный этап")
@@ -314,6 +392,7 @@ async def restart(task_id: int, stage: int) -> dict[str, bool]:
 
 @app.post("/api/tasks/{task_id}/pause", status_code=202)
 async def pause_task(task_id: int) -> dict[str, bool]:
+    require_legacy(task_id)
     get_task(task_id)
     try:
         await dispatcher.pause(task_id)
@@ -324,6 +403,7 @@ async def pause_task(task_id: int) -> dict[str, bool]:
 
 @app.post("/api/tasks/{task_id}/approve", status_code=202)
 async def approve(task_id: int, stage: int) -> dict[str, bool]:
+    require_legacy(task_id)
     get_task(task_id)
     try:
         await dispatcher.force_approve(task_id, stage)
@@ -334,6 +414,7 @@ async def approve(task_id: int, stage: int) -> dict[str, bool]:
 
 @app.post("/api/tasks/{task_id}/merge")
 async def manual_merge(task_id: int, data: ManualMerge) -> dict[str, bool]:
+    require_legacy(task_id)
     try:
         await dispatcher.merged(task_id, data.pr_url)
     except ValueError as exc:
@@ -500,11 +581,12 @@ async def git_webhook(request: Request, x_hub_signature_256: str | None = Header
     url = pr.get("html_url")
     with connect() as conn:
         row = conn.execute(
-            "SELECT id FROM tasks WHERE pr_url=? OR (branch_name=? AND (pr_url IS NULL OR ? IS NULL)) "
+            "SELECT id, pr_url FROM tasks WHERE pr_url=? OR (branch_name=? AND (pr_url IS NULL OR ? IS NULL)) "
             "ORDER BY pr_url=? DESC LIMIT 1",
             (url, branch, url, url),
         ).fetchone()
-    if not row:
+        pi = pi_workflow.view(conn, row["id"]) if row else None
+    if not row or (pi is not None and (pi["phase"] != "done" or not url or row["pr_url"] != url or head.get("sha") != pi["approved_sha"])):
         return {"accepted": False}
     await dispatcher.merged(row["id"], url, head.get("sha"))
     return {"accepted": True, "task_id": row["id"]}
@@ -527,6 +609,7 @@ async def tracker_webhook(request: Request) -> dict[str, Any]:
     if not issue or not answer:
         try:
             task_ids = await dispatcher.reconcile_yougile_answers(issue or None)
+            task_ids += await pi_workflow.reconcile(issue or None)
         except YougileError as exc:
             raise HTTPException(502, str(exc)) from exc
         if len(task_ids) == 1:
@@ -536,9 +619,11 @@ async def tracker_webhook(request: Request) -> dict[str, Any]:
         return {"accepted": False}
     if str(answer).startswith(BOT_PREFIXES):
         return {"accepted": False}
+    pi_waiting = list(pi_workflow.waiting(issue))
     with connect() as conn:
-        row = conn.execute("SELECT id FROM tasks WHERE external_issue_id=? AND status='waiting_answer'", (issue,)).fetchone()
-    if not row:
+        row = conn.execute("SELECT id FROM tasks WHERE external_issue_id=? AND status='waiting_answer' "
+                           "AND id NOT IN (SELECT task_id FROM pi_tasks)", (issue,)).fetchone()
+    if not row and not pi_waiting:
         return {"accepted": False}
     reply_to = (data.get("properties") or {}).get("replyTo")
     message_id = data.get("id")
@@ -550,7 +635,10 @@ async def tracker_webhook(request: Request) -> dict[str, Any]:
         reply_to = (message.get("properties") or {}).get("replyTo")
     if type(reply_to) is not int or reply_to <= 0:
         return {"accepted": False}
-    if not await dispatcher.answer(row["id"], str(answer), yougile_reply=(issue, reply_to)):
+    for task_id, _ in pi_waiting:
+        if pi_workflow.accept_answer(task_id, str(answer), issue=issue, reply_to=reply_to):
+            return {"accepted": True, "task_id": task_id}
+    if not row or not await dispatcher.answer(row["id"], str(answer), yougile_reply=(issue, reply_to)):
         return {"accepted": False}
     return {"accepted": True, "task_id": row["id"]}
 
@@ -615,6 +703,29 @@ async def worker_socket(websocket: WebSocket, authorization: str | None = Header
         pass
     finally:
         await hub.disconnect(websocket)
+
+
+@app.websocket('/ws/worker/pi-v1')
+async def pi_worker_socket(websocket: WebSocket, authorization: str | None = Header(None)) -> None:
+    token = integration_settings().get('worker_token') or settings.worker_token
+    if authorization != f'Bearer {token}':
+        await websocket.close(code=1008, reason='Unauthorized')
+        return
+    if SUBPROTOCOL not in websocket.scope['subprotocols']:
+        await websocket.close(code=1002, reason='Unsupported Pi Worker protocol')
+        return
+    await websocket.accept(subprotocol=SUBPROTOCOL)
+    if not pi_worker_transport.attach(websocket, guarded=websocket.headers.get("x-pi-worker-guard") == "1"):
+        await websocket.close(code=1013, reason='Pi Worker already connected')
+        return
+    try:
+        pi_workflow.schedule()
+        while True:
+            pi_worker_transport.receive(websocket, await websocket.receive_json())
+    except WebSocketDisconnect:
+        pass
+    finally:
+        pi_worker_transport.detach(websocket)
 
 
 app.mount("/avatars", StaticFiles(directory=settings.storage_dir / "avatars"), name="avatars")

@@ -723,3 +723,175 @@ def test_compiler_error_includes_unique_diagnostics(tmp_path):
     with pytest.raises(module.UnityCompilationError) as error:
         asyncio.run(worker.run_unity(tmp_path, 59))
     assert str(error.value).count(diagnostic) == 1
+
+
+@pytest.mark.parametrize("failure", [None, "unity", "push", "active"])
+def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypatch, failure):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import ActiveAgent, PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, "a" * 40))
+        worker.check_pi_checkout = AsyncMock()
+        worker.upsert_pr = AsyncMock(side_effect=AssertionError("No Draft PR"))
+        worker.publish = AsyncMock(side_effect=AssertionError("No legacy publish"))
+        worker.send = AsyncMock()
+        commands = []
+
+        async def fake_pi(path, prompt, *, config, on_active_agents):
+            assert path == checkout and config is worker.pi_config
+            assert "approved plan body" in prompt and "review body" in prompt
+            agent = ActiveAgent("one", "worker", "parent")
+            on_active_agents((agent,))
+            await asyncio.sleep(0)
+            return PiResult("started", "implemented", "stop", None, (agent,) if failure == "active" else ())
+
+        async def execute(argv):
+            commands.append(argv[0])
+            return (1 if failure == "unity" else 0), ""
+
+        async def checked(argv, cwd):
+            assert cwd == checkout
+            commands.append(argv[1])
+            if argv[1] == "status":
+                return " M file"
+            if argv[1] == "rev-parse":
+                return "b" * 40
+            if argv[1] == "push":
+                assert argv == ["git", "push", "origin", f"{'b' * 40}:refs/heads/{request['branch_name']}"]
+                if failure == "push":
+                    raise RuntimeError("connection lost")
+            return ""
+
+        worker.execute = execute
+        worker.checked = checked
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex, request_id=uuid4().hex,
+                       branch_name="Agent-Orchestrator/task-1", approved_plan="approved plan body", review_notes="review body")
+        await worker.assign_pi({**request, "version": 2})
+        worker.send.assert_not_awaited()
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert [message["type"] for message in messages] == ["PI_UNITY_ROSTER", "PI_UNITY_ROSTER", "PI_UNITY_RESULT"]
+        assert all(module.correlation(message) == module.correlation(request) for message in messages)
+        assert messages[0]["active_agents"] == [{"id": "one", "type": "worker", "parent_id": "parent"}]
+        assert messages[1]["active_agents"] == []
+        result = messages[-1]
+        if failure == "active":
+            assert commands == [] and result["status"] == "failed"
+        elif failure == "unity":
+            assert commands == ["fake-unity"] and result["status"] == "failed"
+        else:
+            assert commands == ["fake-unity", "status", "add", "commit", "rev-parse", "push"]
+            assert result["sha"] == "b" * 40
+            assert result["status"] == ("uncertain" if failure else "completed")
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        assert json.loads(journal.read_text(encoding="utf-8"))["status"] == result["status"]
+        worker.publish.assert_not_awaited()
+        worker.upsert_pr.assert_not_awaited()
+        # A fresh worker instance still must not execute a reused run ID.
+        fresh = module.UnityWorker(SimpleNamespace(server=worker.server, token=worker.token, repo=worker.repo,
+                                                   worktrees=worker.worktrees, unity=worker.unity, pi_config=worker.pi_config))
+        fresh.prepare_pi_worktree = AsyncMock()
+        fresh.send = AsyncMock()
+        await fresh.assign_pi({**request, "request_id": uuid4().hex})
+        fresh.prepare_pi_worktree.assert_not_awaited()
+        assert fresh.send.call_args.args[0]["status"] == "uncertain"
+
+    asyncio.run(scenario())
+
+
+def test_pi_socket_ignores_legacy_and_cancels_local_job_on_disconnect(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path, unity="unity",
+                                                    pi_config=module.PiConfig()))
+        worker.assign = AsyncMock()
+        started, stopped = asyncio.Event(), asyncio.Event()
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex, request_id=uuid4().hex,
+                       branch_name="Agent-Orchestrator/task-1", approved_plan="plan", review_notes="")
+
+        async def assign_pi(message):
+            assert message == request
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        class Socket:
+            subprotocol = module.PI_SUBPROTOCOL
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def __aiter__(self):
+                yield json.dumps({"type": "ASSIGN_TASK", "task_id": 1})
+                yield json.dumps(request)
+                await asyncio.wait_for(started.wait(), timeout=1)
+                yield json.dumps(request)  # Duplicate while active is ignored.
+
+        def connect(url, *, additional_headers, subprotocols, ping_interval):
+            assert url == "ws://example/ws/worker/pi-v1"
+            assert subprotocols == [module.PI_SUBPROTOCOL]
+            return Socket()
+
+        worker.assign_pi = AsyncMock(side_effect=assign_pi)
+        monkeypatch.setattr(module.websockets, "connect", connect)
+        await worker.connect_pi()
+        worker.assign.assert_not_awaited()
+        worker.assign_pi.assert_awaited_once_with(request)
+        assert stopped.is_set()
+        assert worker.websocket is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('origin_matches', [True, False])
+def test_guarded_pi_worker_checks_push_url_and_leases_the_approved_base(tmp_path, monkeypatch, origin_matches):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    worker = module.UnityWorker(SimpleNamespace(server='ws://example/ws/worker', token='fake', repo=tmp_path,
+        worktrees=tmp_path / 'worktrees', unity='unity', pi_config=module.PiConfig()))
+    base, sha = 'a' * 40, 'b' * 40
+    request = dict(type='PI_UNITY_ASSIGN', version=1, task_id=1, run_id=uuid4().hex, request_id=uuid4().hex,
+                   branch_name='Agent-Orchestrator/task-1', approved_plan='plan', review_notes='fix',
+                   guard=dict(repo='owner/unity', base=base, branch_exists=True))
+    worker.prepare_pi_worktree = AsyncMock(return_value=(tmp_path, base))
+    worker.check_pi_checkout = AsyncMock()
+    worker.send = AsyncMock()
+    worker.execute = AsyncMock(return_value=(0, ''))
+    from pi_adapter import PiResult
+
+    model = AsyncMock(return_value=PiResult('started', 'done', 'stop', None, ()))
+    monkeypatch.setattr(module, 'run_pi', model)
+
+    async def checked(argv, path):
+        if argv[1] == 'remote':
+            return 'git@github.com:Other/Repo.git' if '--push' in argv and not origin_matches else 'git@github.com:Owner/Unity.git'
+        return sha if argv[1] == 'rev-parse' else ''
+
+    worker.checked = AsyncMock(side_effect=checked)
+    asyncio.run(worker.assign_pi(request))
+    ref = 'refs/heads/' + request['branch_name']
+    pushes = [call.args[0] for call in worker.checked.await_args_list if call.args[0][1] == 'push']
+    if origin_matches:
+        assert pushes == [['git', 'push', f'--force-with-lease={ref}:{base}', 'origin', f'{sha}:{ref}']]
+        assert worker.send.call_args.args[0]['status'] == 'completed'
+    else:
+        model.assert_not_awaited()
+        worker.prepare_pi_worktree.assert_not_awaited()
+        assert not pushes and worker.send.call_args.args[0]['status'] == 'failed'

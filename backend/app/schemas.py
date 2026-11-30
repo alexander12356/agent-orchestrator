@@ -60,11 +60,19 @@ class TaskBase(BaseModel):
 
 
 class TaskCreate(TaskBase):
-    pass
+    execution_mode: Literal["legacy", "pi"] = "legacy"
 
 
 class TaskUpdate(TaskBase):
     pass
+
+
+class PiResume(BaseModel):
+    run_id: str | None = None
+    confirmed_sha: str | None = None
+    question_id: int | None = None
+    retry_worker: bool = False
+    replan: bool = False
 
 
 class TrackerAnswer(BaseModel):

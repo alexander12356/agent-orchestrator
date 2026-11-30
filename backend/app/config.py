@@ -16,6 +16,12 @@ class Settings(BaseSettings):
     tracker_webhook_public_url: str = ""
     telegram_credentials_file: Path | None = None
     auto_start: bool = True
+    pi_enabled: bool = False
+    pi_command: list[str] = ["pi"]
+    pi_model: str = "openai-codex/gpt-6.2-sol"
+    pi_timeout: float = 2400
+    pi_worker_timeout: float = 1800
+    pi_max_revisions: int = 3
 
     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")
 

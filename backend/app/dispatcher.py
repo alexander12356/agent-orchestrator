@@ -266,7 +266,7 @@ class Dispatcher:
         async with self.lock:
             with connect() as conn:
                 rows = conn.execute(
-                    "SELECT * FROM tasks WHERE status IN ('queued', 'waiting_worker') ORDER BY id"
+                    "SELECT * FROM tasks WHERE status IN ('queued', 'waiting_worker') AND id NOT IN (SELECT task_id FROM pi_tasks) ORDER BY id"
                 ).fetchall()
                 tasks = [decode_task(row) for row in rows]
                 agents = {row["id"]: decode_agent(row) for row in conn.execute("SELECT * FROM agents")}
@@ -1322,7 +1322,7 @@ class Dispatcher:
                     (child["task_id"],),
                 ).fetchone()["n"]
                 if not blocked:
-                    conn.execute("UPDATE tasks SET current_stage=1, status='queued', updated_at=? WHERE id=? AND current_stage=0", (now(), child["task_id"]))
+                    conn.execute("UPDATE tasks SET current_stage=1, status='queued', updated_at=? WHERE id=? AND current_stage=0 AND id NOT IN (SELECT task_id FROM pi_tasks)", (now(), child["task_id"]))
         await self.send_pending_cleanup(task_id)
         await self.schedule()
 

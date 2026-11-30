@@ -79,7 +79,7 @@ call :is_running
 if not errorlevel 1 goto start_already
 
 echo [*] Starting orchestrator in WSL2 (%DISTRO%) ...
-%WSLX% bash -c "cd %PROJDIR% && setsid nohup ./.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port %PORT% >> uvicorn.log 2>&1 < /dev/null & sleep 2"
+%WSLX% bash -c "cd %PROJDIR% && setsid nohup env PYTHONPATH=. ./.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port %PORT% >> uvicorn.log 2>&1 < /dev/null & sleep 2"
 if errorlevel 1 goto start_failed
 
 call :wait_healthy
