@@ -54,7 +54,21 @@ def main():
         sys.exit("Expected a non-writable root-owned checkout")
 
     # WSL's interop sockets and Windows drives otherwise cross the Linux UID boundary.
-    for directory in ("/mnt", "/run/WSL", "/usr/lib/wsl", "/tmp/.X11-unix"):
+    # Preserve only the generated resolver file when /etc/resolv.conf points into /mnt.
+    resolver = Path("/mnt/wsl/resolv.conf")
+    resolv_conf = Path("/etc/resolv.conf").resolve()
+    if resolv_conf.is_relative_to("/mnt") and resolv_conf != resolver:
+        sys.exit("Unexpected resolver path under /mnt")
+    dns = resolver.read_bytes() if resolv_conf == resolver else None
+    subprocess.run(["/usr/bin/mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev,noexec",
+                    "tmpfs", "/mnt"], check=True, env={})
+    if dns is not None:
+        resolver.parent.mkdir()
+        resolver.parent.chmod(0o755)
+        resolver.write_bytes(dns)
+        resolver.chmod(0o644)
+    subprocess.run(["/usr/bin/mount", "-o", "remount,ro,nosuid,nodev,noexec", "/mnt"], check=True, env={})
+    for directory in ("/run/WSL", "/usr/lib/wsl", "/tmp/.X11-unix"):
         if Path(directory).is_dir():
             subprocess.run(["/usr/bin/mount", "-t", "tmpfs", "-o", "mode=000,ro,nosuid,nodev,noexec",
                             "tmpfs", directory], check=True, env={})
