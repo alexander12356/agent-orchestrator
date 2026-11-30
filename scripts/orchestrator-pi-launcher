@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+"""WSL runtime entry point for a root backend and a non-root Pi profile."""
+
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+ACCOUNT = "orchestrator-pi"
+INSTALL = Path("/usr/local/libexec/orchestrator-pi")
+SOURCE = Path("/root/projects/agent-orchestrator/pi_adapter")
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("Pi launcher requires the root backend context")
+    args = sys.argv[1:]
+    if not args or args[0] != "--private-mounts":
+        unshare = "/usr/bin/unshare"
+        os.execve(unshare, [unshare, "--mount", "--propagation", "private", "--",
+                            str(INSTALL / "launch"), "--private-mounts", *args], {})
+    args = args[1:]
+    if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
+        sys.exit("Expected a private mount namespace")
+    standard = ["--tools", "read,grep,find,ls,Agent,get_subagent_result"]
+    unity = ["--tools", "run_unity_worker"]
+    names = ["subagent_status.ts"]
+    if args[:2] == unity:
+        names.append("unity_tool.ts")
+    elif args[:2] != standard:
+        sys.exit("Unexpected Pi tool set")
+    if (args[2:] != ["--mode", "rpc", "--no-session", "--model", "openai-codex/gpt-6.2-sol"]
+            + [item for name in names for item in ("--extension", str(SOURCE / name))]):
+        sys.exit("Unexpected Pi RPC arguments")
+
+    cwd = Path.cwd()
+    parent = cwd.parent
+    if (cwd.name != "checkout" or parent.parent != Path("/tmp")
+            or not re.fullmatch(r"orchestrator-pi-[a-z0-9_]{8}", parent.name)):
+        sys.exit("Unexpected Pi checkout location")
+    account = pwd.getpwnam(ACCOUNT)
+    if account.pw_uid == 0 or account.pw_gid == 0:
+        sys.exit("Pi must not run with root UID or GID")
+    info = parent.lstat()
+    if (info.st_uid != 0 or not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        sys.exit("Expected a private root-owned Pi scratch directory")
+    checkout = cwd.lstat()
+    if checkout.st_uid != 0 or checkout.st_mode & 0o022 or not stat.S_ISDIR(checkout.st_mode):
+        sys.exit("Expected a non-writable root-owned checkout")
+
+    # WSL's interop sockets and Windows drives otherwise cross the Linux UID boundary.
+    for directory in ("/mnt", "/run/WSL", "/usr/lib/wsl", "/tmp/.X11-unix"):
+        if Path(directory).is_dir():
+            subprocess.run(["/usr/bin/mount", "-t", "tmpfs", "-o", "mode=000,ro,nosuid,nodev,noexec",
+                            "tmpfs", directory], check=True, env={})
+
+    subprocess.run(["/usr/bin/mount", "--bind", "/dev/null", "/init"], check=True, env={})
+
+    # Only the dedicated service group may traverse this one scratch directory.
+    os.chown(parent, -1, account.pw_gid)
+    os.chmod(parent, 0o710)
+    home = Path(account.pw_dir)
+    native_pi = home / "runtime/node_modules/.bin/pi"
+    path = "/usr/local/bin:/usr/bin:/bin"
+    launcher = "/usr/bin/setpriv"
+    os.execve(launcher, [launcher, "--reuid", str(account.pw_uid), "--regid", str(account.pw_gid),
+                         "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+                         "--ambient-caps=-all", "--", "/usr/local/bin/node", str(native_pi),
+                         *args[:7], *[item for name in names for item in ("--extension", str(INSTALL / name))]],
+              {"HOME": str(home), "USER": ACCOUNT, "LOGNAME": ACCOUNT, "PATH": path, "LANG": "C.UTF-8"})
+
+
+if __name__ == "__main__":
+    main()

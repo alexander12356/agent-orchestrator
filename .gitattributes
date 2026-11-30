@@ -2,3 +2,4 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 scripts/install-repo-tools.sh text eol=lf
+scripts/orchestrator-pi-launcher text eol=lf

@@ -165,3 +165,24 @@ cd frontend && npm test && npm run build
 ### Опциональный маршрут Pi
 
 [Настройка Pi, запуск задачи и восстановление после сбоя](pi_adapter/WORKFLOW.md).
+
+Для существующего root-backend в Ubuntu WSL2 доступен узкий launcher. Он рассчитан
+на штатный checkout `/root/projects/agent-orchestrator`, временные каталоги под
+`/tmp` и отдельную учётку `orchestrator-pi` с приватной группой, уже настроенным
+профилем Pi и пакетом в `$HOME/runtime/node_modules`. Не переносите профиль root.
+После ff-only обновления, из корня WSL checkout выполните от root:
+
+```bash
+install -d -m 0755 /usr/local/libexec/orchestrator-pi
+install -m 0700 scripts/orchestrator-pi-launcher /usr/local/libexec/orchestrator-pi/launch
+install -m 0644 pi_adapter/{subagent_status,unity_tool}.ts /usr/local/libexec/orchestrator-pi/
+ln -sfn /var/lib/orchestrator-pi/runtime/node_modules /usr/local/libexec/orchestrator-pi/node_modules
+```
+
+В staging задайте `ORCHESTRATOR_PI_COMMAND=["/usr/local/libexec/orchestrator-pi/launch"]`
+и оставьте `ORCHESTRATOR_PI_ENABLED=false`. Из того же checkout запустите
+`PYTHONPATH=.:backend .venv/bin/python scripts/smoke-pi-backend.py`. Smoke использует
+backend RPC и временный синтетический checkout; задачи не создаются. После успешной
+проверки и бэкапа SQLite перенесите настройку в `.env`, не включая opt-in. При
+обновлении Pi-расширений переустановите их runtime-копии из той же ревизии.
+Launcher не является полноценной песочницей для недоверенных репозиториев.
