@@ -26,7 +26,8 @@ PI_PHASES = {
     "dispatch": (3, "pi_waiting_worker"), "submitted": (3, "pi_running"),
     "review": (4, "pi_running"), "pr": (4, "pi_running"),
     "publishing_question": (0, "pi_running"), "question": (0, "waiting_answer"),
-    "operator": (0, "needs_human"), "done": (5, "pi_pr_ready"),
+    "operator": (0, "needs_human"), "stopping": (0, "needs_human"), "stopped": (0, "needs_human"),
+    "done": (5, "pi_pr_ready"),
 }
 RUNNABLE = {"plan", "plan_review", "dispatch", "review", "pr"}
 PI_ROUTE_VERSION = 2
@@ -158,6 +159,9 @@ class PiWorkflow:
     def __init__(self):
         self.jobs: dict[int, asyncio.Task] = {}
         self.rosters: dict[int, list[dict]] = {}
+        self.subagents: dict[int, list[dict]] = {}
+        self.server_run: dict[int, str] = {}
+        self.stops: dict[int, str] = {}
 
     def view(self, conn, task_id):
         row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -165,21 +169,253 @@ class PiWorkflow:
             return None
         state = json.loads(row["state"])
         run_id = state.get("run_id")
-        return dict(phase=row["phase"], sha=state.get("sha"), approved_sha=state.get("approved_sha"),
-                    run_id=run_id, questions=state.get("questions") if row["phase"] == "question" else None,
+        version = route_version(state)
+        published = row["phase"] == "question" or state.get("question_id") is not None
+        return dict(phase=row["phase"], route_version=version, sha=state.get("sha"),
+                    approved_sha=state.get("approved_sha"), run_id=run_id,
+                    questions=state.get("questions") if published else None,
+                    answers=state.get("answers") if published else None,
                     server_agents=self.rosters.get(task_id, []) if row["phase"] in RUNNABLE | {"submitted"} else [],
-                    worker_agents=pi_worker_transport.active_agents.get(run_id, []) if row["phase"] == "submitted" else [])
+                    worker_agents=pi_worker_transport.active_agents.get(run_id, []) if row["phase"] == "submitted" else [],
+                    subagents=self.subagent_view(task_id, state, run_id),
+                    checkpoint=self.checkpoint(row["phase"], state) if version >= 2 else None,
+                    controls=self.controls(task_id, row["phase"], state) if version >= 2 else None,
+                    stopping=bool(state.get("stop_requested")) if version >= 2 else None)
+
+    @staticmethod
+    def checkpoint(phase, state):
+        payload = dict(phase=phase, held_from=state.get("held_from"), run_id=state.get("run_id"),
+                       sha=state.get("sha"), approved_plan=state.get("approved_plan"),
+                       plan=state.get("plan"), review_notes=state.get("review_notes"),
+                       question_id=state.get("question_id"), answers=len(state.get("answers", [])),
+                       control_version=state.get("control_version", 0))
+        return hashlib.sha256(dumps(payload).encode()).hexdigest()
+
+    def controls(self, task_id, phase, state):
+        return {"stop": self._stop_capability(phase, state),
+                "continue": self._continue_capability(phase, state),
+                "restart": self._restart_capability(task_id, phase, state)}
+
+    @staticmethod
+    def _stop_capability(phase, state):
+        if phase == "stopping" or state.get("stop_requested"):
+            return dict(enabled=False, kind="deferred", reason="Stop already requested; waiting for a safe boundary")
+        if phase == "plan":
+            return dict(enabled=True, kind="deferred", reason="Planning will stop at the next safe boundary")
+        if phase == "dispatch":
+            return dict(enabled=True, kind="immediate", reason=None)
+        if phase == "submitted":
+            return dict(enabled=False, kind=None, reason="Unity Worker cancel is unavailable; wait for the assignment to settle")
+        if phase == "pr":
+            return dict(enabled=False, kind=None, reason="PR publication is in progress and cannot be stopped safely")
+        return dict(enabled=False, kind=None, reason="Stop is not available for this phase")
+
+    @staticmethod
+    def _continue_capability(phase, state):
+        prior = state.get("held_from")
+        if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
+            return dict(enabled=True, kind="resume", reason=None)
+        if phase == "operator" and prior == "submitted":
+            return dict(enabled=False, kind=None, reason="Reconcile the Unity outcome via the operator resume flow")
+        if phase == "operator" and prior in {"plan", "plan_review", "dispatch"}:
+            return dict(enabled=False, kind=None, reason="This checkpoint cannot resume the same attempt; use restart")
+        if phase == "operator" and prior == "pr":
+            return dict(enabled=False, kind=None, reason="PR publication cannot be continued automatically")
+        if phase == "operator" and prior == "publishing_question":
+            return dict(enabled=False, kind=None, reason="Confirm the YouGile message ID before continuing")
+        return dict(enabled=False, kind=None, reason="Continue is not available for this phase")
+
+    @staticmethod
+    def _restart_capability(task_id, phase, state):
+        prior = state.get("held_from")
+        if phase in ("operator", "stopped") and prior in {"plan", "plan_review", "dispatch"} and not state.get("sha"):
+            return dict(enabled=True, kind="replan", reason=None)
+        if phase == "operator" and prior == "submitted":
+            return dict(enabled=False, kind=None,
+                        reason="Use /pi/resume with retry_worker after reconciling the Unity outcome")
+        return dict(enabled=False, kind=None, reason="Restart is not available for this phase")
 
     def _save(self, conn, task_id, phase, state, reason=None, pr_url=None):
         stage, status = PI_PHASES[phase]
+        if route_version(state) >= 2:
+            state["control_version"] = state.get("control_version", 0) + 1
         conn.execute("UPDATE pi_tasks SET phase=?, state=? WHERE task_id=?", (phase, dumps(state), task_id))
         conn.execute("UPDATE tasks SET status=?, current_stage=COALESCE(NULLIF(?,0), current_stage), hold_reason=?, "
                      "pr_url=COALESCE(?,pr_url), updated_at=? WHERE id=?",
                      (status, stage, reason, pr_url, now(), task_id))
 
+    def record_subagents(self, state, source, run_id, agents):
+        if not run_id or not isinstance(agents, list) or not agents:
+            return
+        state.setdefault("pi_subagents", {})
+        for agent in agents:
+            if not isinstance(agent, dict) or not isinstance(agent.get("id"), str):
+                continue
+            child_id = agent["id"]
+            state["pi_subagents"][f"{source}:{run_id}:{child_id}"] = {
+                **agent, "source": source, "run_id": run_id, "child_id": child_id,
+            }
+
+    def record_server_subagents(self, task_id, state, run_id):
+        self.record_subagents(state, "server", run_id, self.subagents.get(task_id))
+
+    def record_worker_subagents(self, state, run_id):
+        self.record_subagents(state, "worker", run_id, pi_worker_transport.subagents.get(run_id))
+
+    def flush_server_subagents(self, task_id):
+        run_id = self.server_run.get(task_id)
+        agents = self.subagents.get(task_id)
+        if not run_id or not agents:
+            return
+        with transaction() as conn:
+            row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                return
+            state = json.loads(row["state"])
+            before = dict(state.get("pi_subagents", {}))
+            self.record_subagents(state, "server", run_id, agents)
+            if state.get("pi_subagents", {}) != before:
+                conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(state), task_id))
+
+    def subagent_view(self, task_id, state, run_id):
+        rows = [dict(value) for value in state.get("pi_subagents", {}).values()]
+        server_run = self.server_run.get(task_id)
+        if server_run:
+            for agent in self.subagents.get(task_id, []):
+                if not isinstance(agent, dict) or not isinstance(agent.get("id"), str):
+                    continue
+                rows = [row for row in rows
+                        if not (row.get("source") == "server" and row.get("run_id") == server_run
+                                and row.get("child_id") == agent["id"])]
+                rows.append({**agent, "source": "server", "run_id": server_run, "child_id": agent["id"]})
+        if run_id:
+            for agent in pi_worker_transport.subagents.get(run_id, []):
+                if not isinstance(agent, dict) or not isinstance(agent.get("id"), str):
+                    continue
+                rows = [row for row in rows
+                        if not (row.get("source") == "worker" and row.get("run_id") == run_id
+                                and row.get("child_id") == agent["id"])]
+                rows.append({**agent, "source": "worker", "run_id": run_id, "child_id": agent["id"]})
+        return rows
+
     def save(self, task_id, phase, state, **kwargs):
         with transaction() as conn:
             self._save(conn, task_id, phase, state, **kwargs)
+
+    def _release_job(self, task_id, task):
+        if self.jobs.get(task_id) is task:
+            self.jobs.pop(task_id, None)
+
+    def _start_job(self, task_id):
+        job = asyncio.create_task(self.drive(task_id))
+        self.jobs[task_id] = job
+        job.add_done_callback(lambda done, task_id=task_id: self._release_job(task_id, done))
+        return job
+
+    def _stop_requested(self, task_id):
+        reason = self.stops.get(task_id)
+        if reason:
+            return reason
+        with connect() as conn:
+            row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        persisted = json.loads(row["state"])
+        if persisted.get("stop_requested"):
+            return persisted.get("stop_reason") or "Stopped by operator"
+        return None
+
+    def _apply_stop(self, task_id, state, phase, reason):
+        state["held_from"] = phase
+        state.pop("stop_requested", None)
+        state.pop("stop_reason", None)
+        self.save(task_id, "stopped", state, reason=reason)
+        self.stops.pop(task_id, None)
+
+    async def control(self, task_id, action, checkpoint):
+        if not settings.pi_enabled:
+            raise ValueError("Pi mode disabled")
+        if action not in ("continue", "restart", "stop"):
+            raise ValueError("Unsupported Pi control action")
+        with connect() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError("Pi task not found")
+        phase, original = row["phase"], row["state"]
+        state = json.loads(original)
+        if route_version(state) < 2:
+            raise ValueError("Pi controls require the v2 route")
+        if self.checkpoint(phase, state) != checkpoint:
+            raise ValueError("Checkpoint changed; refresh the stage and try again")
+
+        prior = state.get("held_from")
+        if action == "stop":
+            return await self._control_stop(task_id, phase, state, original)
+
+        if action == "continue":
+            if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
+                with transaction() as conn:
+                    current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                    if not current or current["phase"] != phase or current["state"] != original:
+                        raise ValueError("Checkpoint changed; refresh and try again")
+                    resumed = json.loads(current["state"])
+                    resumed.pop("held_from", None)
+                    resumed.pop("stop_requested", None)
+                    resumed.pop("stop_reason", None)
+                    self._save(conn, task_id, "dispatch", resumed)
+                self.schedule()
+                return dict(action=action, status="resumed")
+            raise ValueError("Continue is not available for this checkpoint")
+
+        if phase in ("operator", "stopped") and prior in {"plan", "plan_review", "dispatch"} and not state.get("sha"):
+            if phase == "operator":
+                await self.resume(task_id, replan=True)
+            else:
+                with transaction() as conn:
+                    current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                    if not current or current["phase"] != phase or current["state"] != original:
+                        raise ValueError("Checkpoint changed; refresh and try again")
+                    restarted = json.loads(current["state"])
+                    restarted.pop("held_from", None)
+                    restarted.pop("stop_requested", None)
+                    restarted.pop("stop_reason", None)
+                    self._save(conn, task_id, "plan", restarted)
+                self.schedule()
+            return dict(action=action, status="restarted")
+        raise ValueError("Restart is not available for this checkpoint")
+
+    async def _control_stop(self, task_id, phase, state, original):
+        if phase not in ("plan", "dispatch"):
+            raise ValueError("Stop is not available for this phase")
+        if state.get("stop_requested"):
+            raise ValueError("Stop already requested")
+        job = self.jobs.get(task_id)
+        reason = "Stopped by operator"
+        if phase == "dispatch":
+            with transaction() as conn:
+                current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                if not current or current["phase"] != phase or current["state"] != original:
+                    raise ValueError("Checkpoint changed; refresh and try again")
+                stopped = json.loads(current["state"])
+                stopped["held_from"] = "dispatch"
+                self._save(conn, task_id, "stopped", stopped, reason=reason)
+            if job is not None:
+                job.cancel()
+            return dict(action="stop", status="stopped")
+        with transaction() as conn:
+            current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not current or current["phase"] != phase or current["state"] != original:
+                raise ValueError("Checkpoint changed; refresh and try again")
+            plan_state = json.loads(current["state"])
+            if job is None:
+                plan_state["held_from"] = "plan"
+                self._save(conn, task_id, "stopped", plan_state, reason=reason)
+                return dict(action="stop", status="stopped")
+            plan_state["stop_requested"] = True
+            plan_state["stop_reason"] = reason
+            self._save(conn, task_id, "plan", plan_state, reason="Stop requested; waiting for a safe boundary")
+        self.stops[task_id] = reason
+        return dict(action="stop", status="deferred")
 
     def recover(self):
         with transaction() as conn:
@@ -193,7 +429,7 @@ class PiWorkflow:
         if not settings.pi_enabled:
             return
         with connect() as conn:
-            rows = conn.execute("""SELECT p.task_id, p.phase FROM pi_tasks p WHERE NOT EXISTS (
+            rows = conn.execute("""SELECT p.task_id, p.phase, p.state FROM pi_tasks p WHERE NOT EXISTS (
                 SELECT 1 FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id
                 WHERE d.task_id=p.task_id AND t.merged_to_main=0) ORDER BY p.task_id""").fetchall()
         for row in rows:
@@ -202,7 +438,20 @@ class PiWorkflow:
                 continue
             if phase == "dispatch" and (not pi_worker_transport.guarded or pi_worker_transport.pending):
                 continue
-            self.jobs[task_id] = asyncio.create_task(self.drive(task_id))
+            state = json.loads(row["state"])
+            if state.get("stop_requested"):
+                with transaction() as conn:
+                    current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                    if current is None or current["phase"] != phase:
+                        continue
+                    held = json.loads(current["state"])
+                    if not held.get("stop_requested"):
+                        continue
+                    held["held_from"] = phase
+                    self._save(conn, task_id, "stopped", held,
+                               reason=held.get("stop_reason") or "Stopped at a safe boundary")
+                continue
+            self._start_job(task_id)
 
     async def poll(self):
         while True:
@@ -220,6 +469,9 @@ class PiWorkflow:
         await asyncio.gather(*jobs, return_exceptions=True)
         self.jobs.clear()
         self.rosters.clear()
+        self.subagents.clear()
+        self.server_run.clear()
+        self.stops.clear()
 
     async def model(self, task_id, checkout, prompt, *, unity=None):
         from pi_adapter import PiConfig, run_pi
@@ -229,7 +481,8 @@ class PiWorkflow:
             cfg = PiConfig(command=(*settings.pi_command, "--tools", tools),
                            aliases={"balanced": settings.pi_model}, timeout=settings.pi_timeout)
             result = await run_pi(checkout, prompt, config=cfg, on_unity_request=unity,
-                                  on_active_agents=lambda agents: self.rosters.update({task_id: [asdict(a) for a in agents]}))
+                                  on_active_agents=lambda agents: self.rosters.update({task_id: [asdict(a) for a in agents]}),
+                                  on_subagents=lambda agents: self.subagents.update({task_id: [asdict(a) for a in agents]}))
             if result.disposition != "started" or result.error or result.stop_reason != "stop" or result.active_agents:
                 raise ValueError("Pi did not finish cleanly")
             if unity is None:
@@ -266,10 +519,16 @@ class PiWorkflow:
                 row = conn.execute("SELECT * FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row and row["phase"] != "operator":
                     state = json.loads(row["state"])
+                    state.pop("stop_requested", None)
+                    state.pop("stop_reason", None)
                     state["held_from"] = row["phase"]
                     self._save(conn, task_id, "operator", state, reason=f"Pi stopped at {row['phase']}; operator reconciliation required")
         finally:
+            self.flush_server_subagents(task_id)
+            self.subagents.pop(task_id, None)
+            self.server_run.pop(task_id, None)
             self.rosters.pop(task_id, None)
+            self.stops.pop(task_id, None)
             self.jobs.pop(task_id, None)
 
     async def step(self, task, state):
@@ -302,26 +561,54 @@ class PiWorkflow:
             self.save(task_id, phase, state)
             await self.dispatch_v2(task, state)
             return
-        self.save(task_id, phase, state)
 
         with tempfile.TemporaryDirectory(prefix="orchestrator-pi-") as directory:
             path = Path(directory) / "checkout"
+
+            def stop_if_requested(current_phase):
+                reason = self._stop_requested(task_id)
+                if reason is None:
+                    return False
+                self._apply_stop(task_id, state, current_phase, reason)
+                return True
+
+            if stop_if_requested(phase):
+                return
+            self.save(task_id, phase, state)
             await asyncio.to_thread(restore_checkout, url, ref, sha, path)
+            if stop_if_requested(phase):
+                return
             context = dumps(dict(title=task["title"], description=task["description"], sha=sha,
                                  plan=state.get("plan"), feedback=state.get("plan_feedback"), answers=state.get("answers", []),
                                  worker=state.get("worker_result")))
+
+            async def call(prompt):
+                if stop_if_requested(phase):
+                    return None
+                run_id = uuid4().hex
+                self.server_run[task_id] = run_id
+                try:
+                    value = await self.model(task_id, path, prompt)
+                except Exception:
+                    self.record_server_subagents(task_id, state, run_id)
+                    raise
+                self.record_server_subagents(task_id, state, run_id)
+                return value
+
             if version >= 2:
                 if phase == "plan":
-                    await self.plan_v2(task, state, context, path)
+                    await self.plan_v2(task, state, context, call, stop=stop_if_requested)
                 else:
                     raise ValueError(f"Unsupported Pi v2 phase: {phase}")
                 return
             if phase == "plan":
-                result = await self.model(task_id, path, "Plan the Unity task. Use planner/scout subagents when available. "
+                result = await call("Plan the Unity task. Use planner/scout subagents when available. "
                     'Do not implement. Wait for all subagents. Return raw JSON {"plan":"..."} or '
                     '{"questions":["..."]} for unresolved requirements only. Context data:\n' + context)
+                if result is None:
+                    return
                 if set(result) == {"questions"}:
-                    await self.ask(task, state, phase, result["questions"])
+                    await self.ask(task, state, phase, result["questions"], stop=stop_if_requested)
                 elif set(result) == {"plan"}:
                     state["plan"] = nonempty(result["plan"])
                     self.save(task_id, "plan_review", state)
@@ -329,12 +616,14 @@ class PiWorkflow:
                     raise ValueError("Invalid plan result")
             elif phase == "plan_review":
                 digest = hashlib.sha256(state["plan"].encode()).hexdigest()
-                result = await self.model(task_id, path, "Independently review this exact plan; use auditor subagents when available. "
+                result = await call("Independently review this exact plan; use auditor subagents when available. "
                     "Wait for all subagents. Return raw JSON with decision approve or revise, notes string, "
                     f"and subject equal to this plan digest: {digest}. For unresolved requirements instead return "
                     '{"questions":["..."]}. Context data:\n' + context)
+                if result is None:
+                    return
                 if set(result) == {"questions"}:
-                    await self.ask(task, state, "plan", result["questions"])
+                    await self.ask(task, state, "plan", result["questions"], stop=stop_if_requested)
                 elif self.verdict(result, digest):
                     state["approved_plan"] = digest
                     self.save(task_id, "dispatch", state)
@@ -347,13 +636,15 @@ class PiWorkflow:
                 diff = await asyncio.to_thread(_git, ["diff", "--no-ext-diff", "refs/pi/main...HEAD", "--"], path)
                 diff_path = Path(directory) / "review.diff"
                 diff_path.write_text(diff, encoding="utf-8")
-                result = await self.model(task_id, path, f"Independently review the exact pushed SHA {sha} against "
+                result = await call(f"Independently review the exact pushed SHA {sha} against "
                     f"the approved plan. Read the diff at {diff_path} and inspect this detached checkout. "
                     "Use auditor subagents when available and wait for them. Return raw JSON with decision "
                     f"approve or revise, a notes string and subject equal to {sha}. Context data:\n{context}")
+                if result is None:
+                    return
                 await asyncio.to_thread(require_head, url, branch, sha)
                 if set(result) == {"questions"}:
-                    await self.ask(task, state, "review", result["questions"])
+                    await self.ask(task, state, "review", result["questions"], stop=stop_if_requested)
                 elif self.verdict(result, sha):
                     state["approved_sha"] = sha
                     self.save(task_id, "pr", state)
@@ -388,11 +679,15 @@ class PiWorkflow:
             parts.append("# Verification\n" + "\n".join(f"- {item}" for item in state["checks"]))
         return "\n\n".join(parts)
 
-    async def plan_v2(self, task, state, context, path):
+    async def plan_v2(self, task, state, context, call, stop=None):
         task_id = task["id"]
-        result = await self.model(task_id, path, V2_PLAN_PROMPT + context)
+        result = await call(V2_PLAN_PROMPT + context)
+        if stop is not None and stop("plan"):
+            return
+        if result is None:
+            return
         if set(result) == {"questions"}:
-            await self.ask(task, state, "plan", result["questions"])
+            await self.ask(task, state, "plan", result["questions"], stop=stop)
             return
         if set(result) == {"blocker"}:
             state["held_from"] = "plan"
@@ -425,12 +720,15 @@ class PiWorkflow:
             return
         except Exception:
             state["held_from"] = "submitted"
+            self.record_worker_subagents(state, state["run_id"])
             self.save(task_id, "operator", state, reason="Unity assignment outcome uncertain; verify Worker journal and remote")
             return
         if outcome["status"] != "completed":
             state["held_from"] = "submitted"
+            self.record_worker_subagents(state, state["run_id"])
             self.save(task_id, "operator", state, reason="Unity failed; reconcile before retrying")
             return
+        self.record_worker_subagents(state, state["run_id"])
         state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=outcome["sha"])
         self.save(task_id, "pr", state)
 
@@ -485,12 +783,15 @@ class PiWorkflow:
                 return "Worker unavailable; assignment was not sent. Stop."
             except Exception:
                 state["held_from"] = "submitted"
+                self.record_worker_subagents(state, state["run_id"])
                 self.save(task_id, "operator", state, reason="Unity assignment outcome uncertain; verify Worker journal and remote")
                 return "Assignment outcome uncertain. Stop; do not retry."
             if outcome["status"] != "completed" or (state.get("review_notes") and outcome["sha"] == state.get("sha")):
                 state["held_from"] = "submitted"
+                self.record_worker_subagents(state, state["run_id"])
                 self.save(task_id, "operator", state, reason="Unity failed or produced no revised commit; reconcile before retrying")
                 return "Worker failed. Stop; do not retry."
+            self.record_worker_subagents(state, state["run_id"])
             state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=None)
             self.save(task_id, "review", state)
             return f"Worker successfully pushed {outcome['sha']}. Stop; the host will start independent SHA review."
@@ -500,12 +801,14 @@ class PiWorkflow:
         if not unavailable and (outcome is None or outcome["status"] != "completed"):
             raise ValueError("Unity operation did not complete")
 
-    async def ask(self, task, state, resume, questions):
+    async def ask(self, task, state, resume, questions, *, stop=None):
         if not isinstance(questions, list) or not 1 <= len(questions) <= 20:
             raise ValueError("Invalid Pi questions")
         questions = [nonempty(q, 2000) for q in questions]
         if len(state.get("answers", [])) >= 10:
             raise ValueError("Pi question limit exceeded")
+        if stop is not None and stop(resume):
+            return
         issue = (task["external_issue_id"] or "").strip()
         state.update(issue=issue, questions=questions, question_id=None, resume=resume)
         self.save(task["id"], "publishing_question", state)
@@ -576,6 +879,7 @@ class PiWorkflow:
             elif (not retry_worker and confirmed_sha and SHA.fullmatch(confirmed_sha)
                   and not (state.get("review_notes") and confirmed_sha == state["guard"]["base"])):
                 await asyncio.to_thread(require_head, state["url"], branch, confirmed_sha)
+                self.record_worker_subagents(state, state["run_id"])
                 if version >= 2:
                     state.update(sha=confirmed_sha, approved_sha=confirmed_sha, worker_result={"operator_confirmed": True})
                     phase = "pr"

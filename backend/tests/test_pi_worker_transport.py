@@ -76,6 +76,39 @@ def test_roster_disconnect_and_no_redispatch():
     asyncio.run(scenario())
 
 
+def test_roster_subagents_are_additive_and_old_worker_keeps_working():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        usage = {"input": 10, "output": 2, "cache_read": 3, "cache_write": 1, "total_tokens": 16, "source": "messages"}
+        subagents = [{"id": "child", "type": "worker", "parent_id": None, "status": "running", "usage": usage}]
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": [], "subagents": subagents})
+        assert transport.active_agents[call["run_id"]] == []
+        assert transport.subagents[call["run_id"]] == subagents
+        # An older worker sends only the active roster and must not clear metrics.
+        transport.receive(socket, {**ids, "type": ROSTER,
+                                   "active_agents": [{"id": "old", "type": "worker"}]})
+        assert transport.active_agents[call["run_id"]] == [{"id": "old", "type": "worker"}]
+        assert transport.subagents[call["run_id"]] == subagents
+        # A malformed subagent list must not partially update the projection.
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": [],
+                                   "subagents": [{"id": 1, "type": "worker"}]})
+        assert transport.subagents[call["run_id"]] == subagents
+        transport.receive(socket, {**ids, "type": RESULT, "status": "completed", "sha": "a" * 40,
+                                   "summary": "done", "unity": "ok"})
+        await task
+        # Terminal clears the live roster but retains metrics for the backend projection.
+        assert call["run_id"] not in transport.active_agents
+        assert transport.subagents[call["run_id"]] == subagents
+
+    asyncio.run(scenario())
+
+
 def test_timeout_releases_only_on_terminal_or_disconnect():
     async def scenario():
         transport = PiWorkerTransport()

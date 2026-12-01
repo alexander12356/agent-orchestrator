@@ -26,7 +26,7 @@ from .dispatcher import dispatcher, limits, paused_artifacts, task_dir
 from .documentation_usage import documentation_usage
 from .events import bus
 from . import pricing
-from .schemas import AgentCreate, AgentUpdate, IntegrationSettings, ManualMerge, PiResume, TaskCreate, TaskUpdate, TrackerAnswer
+from .schemas import AgentCreate, AgentUpdate, IntegrationSettings, ManualMerge, PiControl, PiResume, TaskCreate, TaskUpdate, TrackerAnswer
 from .tracker import BOT_PREFIXES, YougileError, ensure_webhook, fetch_chat_message, fetch_import_tasks, integration_settings, sync_yougile_moves_forever, test_connection
 from .worker_hub import hub
 from .pi_route import pi_workflow, pin
@@ -92,7 +92,8 @@ def task_view(task: dict[str, Any], conn: Any, default_budget: int = 0) -> dict[
     if pi is not None:
         task["execution_mode"] = "pi"
         task["pi"] = pi
-    elif settings.pi_enabled and task["status"] == "open":
+    elif (settings.pi_enabled and task["status"] == "open"
+          and not conn.execute("SELECT 1 FROM stage_runs WHERE task_id=?", (task["id"],)).fetchone()):
         task["pi_available"] = True
     agent_id = task["stage_agents"].get(task["current_stage"]) if task["status"] != "open" else None
     task["current_agent"] = decode_agent(conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()) if agent_id else None
@@ -141,6 +142,17 @@ async def resume_pi_task(task_id: int, data: PiResume) -> dict[str, bool]:
     except (RepoError, TimeoutExpired) as exc:
         raise HTTPException(409, "Could not verify the remote branch for Pi resume") from exc
     return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/pi/control", status_code=202)
+async def control_pi_task(task_id: int, data: PiControl) -> dict[str, Any]:
+    get_task(task_id)
+    try:
+        return await pi_workflow.control(task_id, data.action, data.checkpoint or "")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (RepoError, TimeoutExpired) as exc:
+        raise HTTPException(409, "Could not verify the remote branch for Pi control") from exc
 
 
 def validate_dependencies(conn: Any, task_id: int, dependencies: list[int]) -> None:

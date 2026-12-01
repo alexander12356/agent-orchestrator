@@ -28,6 +28,11 @@ def status(rows):
          statusText=json.dumps(rows))
 
 
+def status_v2(payload):
+    emit(type="extension_ui_request", method="setStatus", statusKey="orchestrator.subagents.v2",
+         statusText=json.dumps(payload))
+
+
 request = recv()
 assert request == {"id": "prompt", "type": "prompt", "message": "Line 1\nЮнити \u2028 Line 2"}
 if mode == "exit":
@@ -46,6 +51,40 @@ if mode == "shutdown":
     time.sleep(60)
 if mode == "handled":
     reply(request, disposition="handled")
+elif mode == "metrics":
+    status([])
+    status([{"id": "a", "type": "scout"}])
+    status_v2({"revision": 1, "agents": [
+        {"id": "a", "type": "scout", "status": "running", "depth": 1,
+         "model": "fake/model", "thinking": "medium",
+         "usage": {"input": 10, "output": 2, "cacheRead": 3, "cacheWrite": 1, "totalTokens": 16}},
+    ]})
+    status_v2({"revision": 2, "agents": [
+        {"id": "a", "type": "scout", "status": "running", "depth": 1,
+         "model": "fake/model", "thinking": "medium",
+         "usage": {"input": 20, "output": 4, "cacheRead": 3, "cacheWrite": 2, "totalTokens": 29},
+         "usageSource": "messages"},
+        {"id": "b", "type": "auditor", "status": "completed", "depth": 1, "parentAgentId": "a",
+         "model": "fake/model", "thinking": "low",
+         "usage": {"input": 5, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 6},
+         "usageSource": "terminal"},
+        {"id": "c", "type": "worker", "status": "failed", "depth": 1},
+    ]})
+    status_v2({"revision": 1, "agents": [
+        {"id": "a", "type": "scout", "status": "running",
+         "usage": {"input": 10, "output": 2, "cacheRead": 3, "cacheWrite": 1, "totalTokens": 16}},
+    ]})
+    status([])
+    # A low-level run ends before its retry/continuation settles.
+    emit(type="agent_end", willRetry=True)
+    emit(type="response", command="prompt", id="unrelated", success=False)
+    emit(type="agent_settled", aborted=False)
+    reply(request, disposition="started")
+    messages = recv()
+    assert messages == {"type": "get_messages", "id": "messages"}
+    reply(messages, messages=[
+        {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Готово\u2028!"}]},
+    ])
 else:
     if mode == "ok":
         status([])

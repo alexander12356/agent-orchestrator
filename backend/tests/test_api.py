@@ -76,6 +76,20 @@ def test_task_without_agent_assignment_does_not_get_default_agent(client, agent)
     assert task['status'] == 'queued'
 
 
+def test_pi_available_only_for_unstarted_open_tasks(client, monkeypatch):
+    monkeypatch.setattr(settings, 'pi_enabled', True)
+    started = client.post('/api/tasks', json={'title': 'Open with runs', 'stage_agents': {}}).json()
+    unstarted = client.post('/api/tasks', json={'title': 'Open unstarted', 'stage_agents': {}}).json()
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET status='open' WHERE id IN (?, ?)", (started['id'], unstarted['id']))
+        conn.execute("INSERT INTO stage_runs(task_id, stage, attempt, status, started_at) VALUES (?, 1, 1, 'completed', ?)",
+                     (started['id'], now()))
+
+    views = {view['id']: view for view in client.get('/api/tasks').json()}
+    assert views[started['id']].get('pi_available') is None
+    assert views[unstarted['id']]['pi_available'] is True
+
+
 def test_dependency_cycle_is_rejected(client, agent):
     first = make_task(client, agent, 'First')
     second = make_task(client, agent, 'Second', [first['id']])

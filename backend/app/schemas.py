@@ -75,6 +75,11 @@ class PiResume(BaseModel):
     replan: bool = False
 
 
+class PiControl(BaseModel):
+    action: Literal["continue", "stop", "restart"]
+    checkpoint: str | None = None
+
+
 class TrackerAnswer(BaseModel):
     answer: str = Field(min_length=1)
 

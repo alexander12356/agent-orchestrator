@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Tasks from './Tasks';
-import { Agent, Task } from './types';
+import { Agent, StageRun, Task } from './types';
 
 const task: Task = {
   id: 7,
@@ -152,6 +152,47 @@ describe('Bot assignment', () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string).token_budget).toBe(5000);
+  });
+});
+
+describe('Pi v2 start', () => {
+  const run: StageRun = {
+    id: 1, task_id: 7, stage: 1, attempt: 1, status: 'completed', started_at: '2026-01-01T00:00:00Z',
+    is_fallback: false, input_tokens: 0, output_tokens: 0, cache_tokens: 0, tokens_estimated: false,
+  };
+
+  it('starts Pi v2 for a server-eligible open task', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 202 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const reload = vi.fn();
+    render(<Tasks tasks={[{ ...task, pi_available: true }]} agents={[]} reload={reload} openTask={vi.fn()} onDeleted={vi.fn()} notify={vi.fn()}/>);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Запустить Pi v2' }));
+
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith('/api/tasks/7/pi/start', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('reloads and reports a conflict when Pi start is rejected', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'Pi opt-in requires an unstarted task' }), { status: 409 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const reload = vi.fn();
+    const notify = vi.fn();
+    render(<Tasks tasks={[{ ...task, pi_available: true }]} agents={[]} reload={reload} openTask={vi.fn()} onDeleted={vi.fn()} notify={notify}/>);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Запустить Pi v2' }));
+
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    expect(notify).toHaveBeenCalledWith('Pi opt-in requires an unstarted task');
+    expect(fetchMock).toHaveBeenCalledWith('/api/tasks/7/pi/start', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('hides Pi v2 for an already started or merged task', () => {
+    const started = { ...task, pi_available: true, runs: [run] };
+    const merged = { ...task, id: 8, pi_available: true, merged_to_main: true };
+    render(<Tasks tasks={[started, merged]} agents={[]} reload={vi.fn()} openTask={vi.fn()} onDeleted={vi.fn()} notify={vi.fn()}/>);
+
+    expect(screen.queryByRole('button', { name: 'Запустить Pi v2' })).not.toBeInTheDocument();
   });
 });
 

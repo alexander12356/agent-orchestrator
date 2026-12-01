@@ -8,6 +8,13 @@ export const canStartPipeline = (task: Task) =>
 export const canPausePipeline = (task: Task) =>
   ['queued', 'running', 'waiting_worker'].includes(task.status);
 
+export type PiControlAction = 'continue' | 'stop' | 'restart';
+export const piControl = (taskId: number, action: PiControlAction, checkpoint?: string | null) =>
+  api<{ action: string; status: string }>(`/tasks/${taskId}/pi/control`, {
+    method: 'POST',
+    body: JSON.stringify({ action, checkpoint }),
+  });
+
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(base + path, { ...options, headers: { 'Content-Type': 'application/json', ...options?.headers } });
   if (!response.ok) {

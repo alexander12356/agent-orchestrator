@@ -730,7 +730,7 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
     from unittest.mock import AsyncMock
     from uuid import uuid4
 
-    from pi_adapter import ActiveAgent, PiResult
+    from pi_adapter import ActiveAgent, PiResult, Subagent, SubagentUsage
 
     async def scenario():
         worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
@@ -744,11 +744,14 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         worker.send = AsyncMock()
         commands = []
 
-        async def fake_pi(path, prompt, *, config, on_active_agents):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None):
             assert path == checkout and config is worker.pi_config
             assert "approved plan body" in prompt and "review body" in prompt
             agent = ActiveAgent("one", "worker", "parent")
             on_active_agents((agent,))
+            if on_subagents is not None:
+                on_subagents((Subagent("one", "worker", parent_id="parent", status="running",
+                                       usage=SubagentUsage(7, 2, 1, 1, 11, "messages")),))
             await asyncio.sleep(0)
             return PiResult("started", "implemented", "stop", None, (agent,) if failure == "active" else ())
 
@@ -781,7 +784,10 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         assert [message["type"] for message in messages] == ["PI_UNITY_ROSTER", "PI_UNITY_ROSTER", "PI_UNITY_RESULT"]
         assert all(module.correlation(message) == module.correlation(request) for message in messages)
         assert messages[0]["active_agents"] == [{"id": "one", "type": "worker", "parent_id": "parent"}]
+        assert messages[0]["subagents"][0]["id"] == "one"
+        assert messages[0]["subagents"][0]["usage"]["total_tokens"] == 11
         assert messages[1]["active_agents"] == []
+        assert messages[1]["subagents"] == messages[0]["subagents"]
         result = messages[-1]
         if failure == "active":
             assert commands == [] and result["status"] == "failed"

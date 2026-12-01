@@ -24,12 +24,32 @@ class Pending:
     abandoned: bool = False
 
 
+def valid_subagent(agent):
+    if not isinstance(agent, dict) or not isinstance(agent.get("id"), str) or not isinstance(agent.get("type"), str):
+        return False
+    if agent.get("parent_id") is not None and not isinstance(agent["parent_id"], str):
+        return False
+    usage = agent.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            return False
+        for key in ("input", "output", "cache_read", "cache_write", "total_tokens"):
+            value = usage.get(key)
+            if type(value) is not int or value < 0:
+                return False
+        source = usage.get("source")
+        if source is not None and source not in ("messages", "terminal"):
+            return False
+    return True
+
+
 class PiWorkerTransport:
     def __init__(self):
         self.socket = None
         self.guarded = False
         self.pending: Pending | None = None
         self.active_agents: dict[str, list[dict]] = {}
+        self.subagents: dict[str, list[dict]] = {}
         self.dispatched: set[str] = set()
 
     def attach(self, socket, *, guarded: bool = False) -> bool:
@@ -60,12 +80,19 @@ class PiWorkerTransport:
         kind = message.get("type")
         if kind == ROSTER and not pending.abandoned:
             agents = message.get("active_agents")
-            if isinstance(agents, list) and all(
+            if not (isinstance(agents, list) and all(
                 isinstance(agent, dict) and isinstance(agent.get("id"), str)
                 and isinstance(agent.get("type"), str)
                 and (agent.get("parent_id") is None or isinstance(agent["parent_id"], str)) for agent in agents
-            ):
-                self.active_agents[pending.ids["run_id"]] = agents
+            )):
+                return
+            subagents = message.get("subagents")
+            if subagents is not None and not (isinstance(subagents, list) and all(valid_subagent(agent) for agent in subagents)):
+                return
+            run_id = pending.ids["run_id"]
+            self.active_agents[run_id] = agents
+            if subagents is not None:
+                self.subagents[run_id] = subagents
         elif kind == RESULT:
             status = message.get("status")
             if status == "completed":

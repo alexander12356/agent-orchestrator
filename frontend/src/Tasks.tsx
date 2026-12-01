@@ -1,5 +1,5 @@
 import TokenUsage from './TokenUsage';
-import { Check, ChevronRight, ListTodo, LockKeyhole, Pause, Play, Plus, Search, Square, Trash2, UserRound } from 'lucide-react';
+import { Bot, Check, ChevronRight, ListTodo, LockKeyhole, Pause, Play, Plus, Search, Square, Trash2, UserRound } from 'lucide-react';
 import { FormEvent, useMemo, useState } from 'react';
 import { api, canPausePipeline, canStartPipeline } from './api';
 import { Avatar, Empty, Modal, StageBadge } from './components';
@@ -14,6 +14,7 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
   const [selectedPath, setSelectedPath] = useState<string[]>([]);
   const [editing, setEditing] = useState<Task | 'new' | null>(null);
   const [pending, setPending] = useState<number | null>(null);
+  const [piPending, setPiPending] = useState<number | null>(null);
   const hierarchy = useMemo(() => buildTaskHierarchy(tasks), [tasks]);
   const activePath = useMemo(() => availableTaskPath(hierarchy, selectedPath), [hierarchy, selectedPath]);
   const visible = useMemo(() => tasks.filter(task => {
@@ -40,6 +41,18 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
     } catch (error) { notify((error as Error).message); }
     finally { setPending(null); }
   };
+  const canStartPiV2 = (task: Task) => !!task.pi_available && !task.merged_to_main && task.status === 'open' && !task.pi && !(task.runs?.length);
+  const startPiV2 = async (task: Task) => {
+    setPiPending(task.id);
+    try {
+      await api(`/tasks/${task.id}/pi/start`, { method: 'POST' });
+      notify(`Задача #${task.id} переведена в Pi v2`);
+      await reload();
+    } catch (error) {
+      notify((error as Error).message);
+      await reload();
+    } finally { setPiPending(null); }
+  };
   return <main className="mx-auto max-w-[1500px] p-7">
     <div className="mb-6 flex flex-wrap items-center justify-between gap-4"><div><h1 className="text-2xl font-semibold tracking-tight">Задачи</h1><p className="mt-1 text-sm text-slate-500">Управление полным циклом разработки</p></div><button className="btn btn-primary" onClick={() => setEditing('new')}><Plus size={16}/> Новая задача</button></div>
     <div className="grid items-start gap-4 lg:grid-cols-[14rem_minmax(0,1fr)]">
@@ -65,6 +78,7 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
         <td className="px-3 py-4">{task.status === 'open' || task.current_stage === 0 ? <span className="text-slate-600">—</span> : task.current_stage === 5 ? <span className="flex items-center gap-2 text-xs text-slate-400"><UserRound size={18}/> Человек</span> : <span className="flex items-center gap-2 text-xs"><Avatar agent={task.current_agent}/><span>{task.current_agent?.name || '—'}</span></span>}</td>
         <td className="max-w-xs px-3 py-4">{task.dependencies.length ? <div className="flex flex-col gap-1">{task.dependencies.map(dep => <span key={dep.id} className={`flex items-center gap-1.5 text-[11px] ${dep.merged_to_main ? 'text-slate-500' : 'text-amber-300/70'}`}>{dep.merged_to_main ? <Check size={12}/> : <LockKeyhole size={11}/>} #{dep.id} {dep.title}</span>)}</div> : <span className="text-slate-700">—</span>}</td>
         <td className="px-3"><div className="flex opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+          {canStartPiV2(task) && <button className="icon-btn !text-indigo-400" title="Запустить Pi v2" aria-label="Запустить Pi v2" disabled={piPending === task.id} onClick={() => startPiV2(task)}><Bot size={16}/></button>}
           {(canStartPipeline(task) || task.status === 'paused') && <button className="icon-btn !text-emerald-400" title={['needs_human', 'paused'].includes(task.status) ? 'Продолжить' : 'Запустить пайплайн'} disabled={pending === task.id} onClick={() => changeExecution(task, 'start')}><Play size={16}/></button>}
           {canPausePipeline(task) && <button className="icon-btn !text-amber-400" title="Приостановить" disabled={pending === task.id} onClick={() => changeExecution(task, 'pause')}><Pause size={16}/></button>}
           <button className="icon-btn" title="Редактировать" onClick={() => setEditing(task)}><ChevronRight size={17}/></button><button className="icon-btn !text-rose-400" title="Удалить задачу" onClick={() => remove(task)}><Trash2 size={16}/></button>

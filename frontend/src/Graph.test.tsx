@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { StageBadge } from './components';
 import Graph from './Graph';
@@ -122,4 +122,130 @@ it('shows task-bound Pi status and both rosters, clearing them when the operatio
   expect(screen.getByRole('status')).toHaveTextContent('Ожидание оператора');
   expect(screen.queryByText(/srv-1|unity-1/)).not.toBeInTheDocument();
   expect(screen.getAllByText('Нет активных субагентов')).toHaveLength(2);
+});
+
+it('renders Pi v2 stages, PR result and published questions with accepted answers', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 8, title: 'Pi v2 task', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: 'Требования к фиче', branch_name: 'Agent-Orchestrator/task-8', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [{ id: 'srv-1', type: 'planner' }], worker_agents: [],
+      questions: ['Which asset?'], answers: [{ questions: ['Which asset?'], answer: 'Use the cabin.' }] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  expect(screen.getByRole('tab', { name: 'Документация' })).toBeInTheDocument();
+  expect(screen.getByRole('tab', { name: 'Реализация' })).toBeInTheDocument();
+  expect(screen.getByText('PR: Ожидается')).toBeInTheDocument();
+  expect(screen.getByText('Требования к фиче')).toBeInTheDocument();
+  expect(screen.getByText('Which asset?')).toBeInTheDocument();
+  expect(screen.getByText('Use the cabin.')).toBeInTheDocument();
+  expect(screen.getByText('planner')).toBeInTheDocument();
+  expect(screen.getByText('srv-1')).toBeInTheDocument();
+});
+
+it('renders Pi v2 subagent history with status, model and metrics', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 10, title: 'Pi v2 metrics', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-10', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], subagents: [
+      { id: 'srv-1', type: 'planner', status: 'completed', model: 'fake/model', thinking: 'high',
+        source: 'server', run_id: 'run-1', child_id: 'srv-1',
+        usage: { input: 10, output: 2, cache_read: 3, cache_write: 1, total_tokens: 16, source: 'terminal' } },
+      { id: 'srv-2', type: 'scout', status: 'running', parent_id: 'srv-1',
+        source: 'server', run_id: 'run-1', child_id: 'srv-2',
+        usage: { input: 5, output: 1, cache_read: 0, cache_write: 0, total_tokens: 6, source: 'messages' } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  expect(screen.getByText('planner')).toBeInTheDocument();
+  expect(screen.getByText('scout')).toBeInTheDocument();
+  expect(screen.getByText('Завершён')).toBeInTheDocument();
+  expect(screen.getByText('Выполняется')).toBeInTheDocument();
+  expect(screen.getByText('Модель: fake/model · high')).toBeInTheDocument();
+  expect(screen.getByText(/16 tok · Вход 10 · Выход 2 · Кэш 3\/1/)).toBeInTheDocument();
+  expect(screen.getByText(/≥ 6 tok · Вход 5 · Выход 1 · Кэш 0\/0/)).toBeInTheDocument();
+});
+
+it('scopes Pi v2 child identity by source and keeps orphans visible', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 9, title: 'Pi v2 roster', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-9', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'submitted', route_version: 2,
+      server_agents: [{ id: 'same', type: 'planner' }],
+      worker_agents: [{ id: 'same', type: 'worker', parent_id: 'missing-parent' }] },
+  };
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+
+  expect(screen.getByText('planner')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  expect(screen.getByText('worker')).toBeInTheDocument();
+  expect(screen.getByText('← missing-parent')).toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, worker_agents: [] } }}/>);
+  expect(screen.getByText('Нет данных')).toBeInTheDocument();
+  expect(screen.queryByText('Пройден')).not.toBeInTheDocument();
+});
+
+it('shows Pi v2 stage controls with honest disabled reasons', () => {
+  const task: Task = {
+    id: 12, title: 'Pi v2 control', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-12', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: {
+      phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], checkpoint: 'cp-1',
+      controls: {
+        stop: { enabled: true, kind: 'deferred', reason: 'Planning will stop at the next safe boundary' },
+        continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
+        restart: { enabled: false, kind: null, reason: 'Restart is not available for this phase' },
+      },
+      stopping: false,
+    },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const stop = screen.getByRole('button', { name: 'Остановить' });
+  expect(stop).toBeEnabled();
+  expect(stop).toHaveAttribute('title', 'Planning will stop at the next safe boundary');
+  expect(screen.getByRole('button', { name: 'Продолжить' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Перезапустить' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Продолжить' })).toHaveAttribute('title', 'Continue is not available for this phase');
+});
+
+it('stops a Pi v2 stage and reloads after the control call', async () => {
+  const task: Task = {
+    id: 12, title: 'Pi v2 control', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-12', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: {
+      phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], checkpoint: 'cp-1',
+      controls: {
+        stop: { enabled: true, kind: 'deferred', reason: 'Planning will stop at the next safe boundary' },
+        continue: { enabled: false, kind: null, reason: null },
+        restart: { enabled: false, kind: null, reason: null },
+      },
+      stopping: false,
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'stop', status: 'deferred' }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify}/>);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Остановить' }));
+
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Остановка будет выполнена на безопасной границе'));
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/12/pi/control', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ action: 'stop', checkpoint: 'cp-1' }),
+  }));
+  expect(reload).toHaveBeenCalled();
 });

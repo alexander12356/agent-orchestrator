@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping
 
@@ -19,6 +19,31 @@ class ActiveAgent:
 
 
 @dataclass(frozen=True)
+class SubagentUsage:
+    input: int
+    output: int
+    cache_read: int
+    cache_write: int
+    total_tokens: int
+    source: str | None = None  # "messages" while running, "terminal" on completion
+
+
+@dataclass(frozen=True)
+class Subagent:
+    id: str
+    type: str
+    parent_id: str | None = None
+    status: str | None = None
+    depth: int | None = None
+    model: str | None = None
+    thinking: str | None = None
+    requested_thinking: str | None = None
+    started_at: int | None = None
+    completed_at: int | None = None
+    usage: SubagentUsage | None = None
+
+
+@dataclass(frozen=True)
 class PiResult:
     disposition: str
     text: str
@@ -26,6 +51,8 @@ class PiResult:
     error: str | None
     # None means no roster was reported; () means available but empty.
     active_agents: tuple[ActiveAgent, ...] | None
+    # None means no subagent ledger was reported; () means available but empty.
+    subagents: tuple[Subagent, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -41,9 +68,65 @@ class PiConfig:
 
 
 _STATUS_KEY = "orchestrator.subagents.v1"
+_SUBAGENT_STATUS_KEY = "orchestrator.subagents.v2"
 _BRIDGE = Path(__file__).resolve().with_name("subagent_status.ts")
 _UNITY_TOOL = Path(__file__).resolve().with_name("unity_tool.ts")
 _UNITY_REQUEST = "orchestrator.unity.run.v1"
+
+
+def _parse_int(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def _parse_usage(value):
+    if not isinstance(value, dict):
+        return None
+    fields = {}
+    for source_key, target_key in (
+        ("input", "input"), ("output", "output"), ("cacheRead", "cache_read"),
+        ("cacheWrite", "cache_write"), ("totalTokens", "total_tokens"),
+    ):
+        parsed = _parse_int(value.get(source_key))
+        if parsed is None:
+            return None
+        fields[target_key] = parsed
+    return SubagentUsage(**fields)
+
+
+def _parse_subagent(value):
+    if not isinstance(value, dict) or not isinstance(value.get("id"), str) or not isinstance(value.get("type"), str):
+        raise ValueError("Invalid subagent fields")
+    parent_id = value.get("parentAgentId")
+    if parent_id is not None and not isinstance(parent_id, str):
+        raise ValueError("Invalid subagent parent")
+    status = value.get("status")
+    if status is not None and status not in ("running", "completed", "failed"):
+        raise ValueError("Invalid subagent status")
+    model = value.get("model")
+    thinking = value.get("thinking")
+    requested_thinking = value.get("requestedThinking")
+    for field in (model, thinking, requested_thinking):
+        if field is not None and not isinstance(field, str):
+            raise ValueError("Invalid subagent model/thinking")
+    usage = _parse_usage(value.get("usage"))
+    usage_source = value.get("usageSource")
+    if usage_source is not None and usage_source not in ("messages", "terminal"):
+        raise ValueError("Invalid subagent usage source")
+    if usage is not None and usage_source is not None:
+        usage = replace(usage, source=usage_source)
+    return Subagent(
+        id=value["id"],
+        type=value["type"],
+        parent_id=parent_id,
+        status=status,
+        depth=_parse_int(value.get("depth")),
+        model=model,
+        thinking=thinking,
+        requested_thinking=requested_thinking,
+        started_at=_parse_int(value.get("startedAt")),
+        completed_at=_parse_int(value.get("completedAt")),
+        usage=usage,
+    )
 
 
 async def run_pi(
@@ -53,6 +136,7 @@ async def run_pi(
     config: PiConfig | None = None,
     alias: str | None = None,
     on_active_agents: Callable[[tuple[ActiveAgent, ...]], None] | None = None,
+    on_subagents: Callable[[tuple[Subagent, ...]], None] | None = None,
     on_unity_request: Callable[[], Awaitable[str]] | None = None,
 ) -> PiResult:
     """Run in a trusted checkout. Roster callbacks are synchronous and must not block."""
@@ -80,6 +164,8 @@ async def run_pi(
     assert stdin is not None and stdout is not None and stderr is not None
     diagnostics = bytearray()
     roster: tuple[ActiveAgent, ...] | None = None
+    subagents: tuple[Subagent, ...] | None = None
+    subagent_revision = -1
 
     async def read_stderr():
         while chunk := await stderr.read(4096):
@@ -98,7 +184,7 @@ async def run_pi(
         await send({"type": "extension_ui_response", "id": request_id, "value": value})
 
     async def read():
-        nonlocal roster, tool_request
+        nonlocal roster, tool_request, subagents, subagent_revision
         try:
             line = await stdout.readline()
             if not line:
@@ -130,6 +216,24 @@ async def run_pi(
                     raise PiError("Invalid Pi subagent roster") from exc
                 if on_active_agents is not None:
                     on_active_agents(roster)
+            elif method == "setStatus" and record.get("statusKey") == _SUBAGENT_STATUS_KEY:
+                try:
+                    payload = json.loads(record["statusText"])
+                    if not isinstance(payload, dict) or not isinstance(payload.get("agents"), list):
+                        raise ValueError("Expected subagent snapshot object")
+                    revision = payload.get("revision")
+                    if type(revision) is not int:
+                        raise ValueError("Invalid subagent snapshot revision")
+                    if revision <= subagent_revision:
+                        return record  # Duplicate/stale snapshot: keep the newer ledger.
+                    rows = payload["agents"]
+                    parsed = tuple(_parse_subagent(row) for row in rows)
+                except (AttributeError, TypeError, KeyError, ValueError) as exc:
+                    raise PiError("Invalid Pi subagent metrics") from exc
+                subagent_revision = revision
+                subagents = parsed
+                if on_subagents is not None:
+                    on_subagents(subagents)
         return record
 
     def response(record, command):
@@ -154,7 +258,7 @@ async def run_pi(
             elif record["type"] == "agent_settled":
                 settled = record
         if disposition == "handled":
-            return PiResult(disposition, "", None, None, roster)
+            return PiResult(disposition, "", None, None, roster, subagents)
 
         await send({"id": "messages", "type": "get_messages"})
         while True:
@@ -174,7 +278,7 @@ async def run_pi(
         error = final.get("errorMessage")
         if any(value is not None and not isinstance(value, str) for value in (reason, error)):
             raise PiError("Invalid Pi assistant stop reason or error")
-        return PiResult(disposition, text, reason, error, roster)
+        return PiResult(disposition, text, reason, error, roster, subagents)
 
     async def drain_stdout():
         while await stdout.read(65536):

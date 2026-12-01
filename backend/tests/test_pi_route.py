@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -275,6 +276,63 @@ def test_missing_route_version_uses_old_route(client, harness):
     assert "Reviewed commit" in harness.posts[0]["body"]
 
 
+def test_pi_view_exposes_route_version_and_published_qa_only(client, harness):
+    task = create(client, "Happy")
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    state.update(questions=["Which asset?"], question_id=None,
+                 answers=[dict(questions=["Which asset?"], answer="Use the cabin.")])
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+        view = pi_route.pi_workflow.view(conn, task["id"])
+    assert view["route_version"] == pi_route.PI_ROUTE_VERSION
+    assert view["questions"] is None
+    assert view["answers"] is None
+
+    state["question_id"] = 11
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+        view = pi_route.pi_workflow.view(conn, task["id"])
+    assert view["questions"] == ["Which asset?"]
+    assert view["answers"] == [dict(questions=["Which asset?"], answer="Use the cabin.")]
+
+
+def test_pi_view_defaults_missing_route_version_to_v1(client, harness):
+    task = create(client, route_version=1)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state.pop("route_version", None)
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+        view = pi_route.pi_workflow.view(conn, task["id"])
+    assert view["route_version"] == 1
+
+
+def test_pi_subagent_projection_persists_and_views(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    task_id = task["id"]
+    workflow = pi_route.pi_workflow
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()[0])
+    workflow.record_subagents(state, "server", "server-run-1", [
+        {"id": "child-a", "type": "scout", "status": "completed", "model": "fake/model",
+         "thinking": "low", "usage": {"input": 5, "output": 1, "cache_read": 0, "cache_write": 0,
+                                    "total_tokens": 6, "source": "terminal"}},
+    ])
+    assert state["pi_subagents"]["server:server-run-1:child-a"]["child_id"] == "child-a"
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task_id))
+    with connect() as conn:
+        view = workflow.view(conn, task_id)
+    assert [row["child_id"] for row in view["subagents"]] == ["child-a"]
+    assert view["subagents"][0]["model"] == "fake/model"
+    assert view["subagents"][0]["usage"]["source"] == "terminal"
+
+
 def test_v2_routine_dispatches_directly_and_publishes_without_review(client, harness, monkeypatch):
     calls = []
     original = pi_route.pi_workflow.model
@@ -390,3 +448,247 @@ def test_v2_unavailable_worker_is_proven_unsent(client, harness):
     saved = json.loads(row["state"])
     assert saved["run_id"] and saved.get("held_from") is None
     harness.gh.assert_not_called()
+
+
+def test_v2_control_stop_dispatch_never_sends(client, harness):
+    task = create(client)
+    view = phase(client, task, "dispatch")
+    assert view["pi"]["controls"]["stop"] == {"enabled": True, "kind": "immediate", "reason": None}
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "stop", "status": "stopped"}
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "stopped"
+    assert detail["hold_reason"] == "Stopped by operator"
+    repeat = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "stop", "checkpoint": detail["pi"]["checkpoint"]})
+    assert repeat.status_code == 409
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assert pi_worker_transport.pending is None
+    harness.gh.assert_not_called()
+
+
+def test_v2_control_stop_stale_after_submitted_fails_closed(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    stale = queued["pi"]["checkpoint"]
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        submitted = wait(client, task, lambda view: view["pi"]["phase"] == "submitted")
+        controls = submitted["pi"]["controls"]
+        assert controls["stop"]["enabled"] is False
+        assert "cancel is unavailable" in controls["stop"]["reason"]
+        assert controls["restart"]["enabled"] is False
+        assert controls["continue"]["enabled"] is False
+        stale_resp = client.post(f"/api/tasks/{task['id']}/pi/control",
+                                 json={"action": "stop", "checkpoint": stale})
+        assert stale_resp.status_code == 409
+        assert "Checkpoint changed" in stale_resp.json()["detail"]
+        fresh_resp = client.post(f"/api/tasks/{task['id']}/pi/control",
+                                 json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]})
+        assert fresh_resp.status_code == 409
+        assert "Stop is not available" in fresh_resp.json()["detail"]
+    harness.gh.assert_not_called()
+
+
+def test_v2_control_continue_requeues_stopped_dispatch(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "stopped"
+    assert detail["pi"]["controls"]["continue"]["enabled"] is True
+    resumed = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "continue", "checkpoint": detail["pi"]["checkpoint"]})
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json() == {"action": "continue", "status": "resumed"}
+    requeued = client.get(f"/api/tasks/{task['id']}").json()
+    assert requeued["pi"]["phase"] == "dispatch"
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        assert assignment["approved_plan"].startswith("# SDD")
+        assert assignment["guard"] == {"repo": "owner/unity", "base": MAIN, "branch_exists": False}
+
+
+def test_v2_control_restart_replans_operator_checkpoint(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='operator' WHERE task_id=?", (task["id"],))
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["held_from"] = "plan"
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["controls"]["restart"] == {"enabled": True, "kind": "replan", "reason": None}
+    assert view["pi"]["controls"]["continue"]["enabled"] is False
+    resume = AsyncMock()
+    monkeypatch.setattr(pi_route.pi_workflow, "resume", resume)
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "restart", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "restart", "status": "restarted"}
+    resume.assert_awaited_once_with(task["id"], replan=True)
+
+
+def test_v2_control_stop_plan_is_deferred_and_stops_at_boundary(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    release = asyncio.Event()
+    started = threading.Event()
+
+    async def slow_model(task_id, checkout, prompt, *, unity=None):
+        started.set()
+        await release.wait()
+        return {"sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"]}
+
+    monkeypatch.setattr(pi_route.pi_workflow, "model", slow_model)
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert started.wait(5), "planning model did not start"
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["phase"] == "plan"
+    assert view["pi"]["controls"]["stop"]["enabled"] is True
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "stop", "status": "deferred"}
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "plan"
+    assert detail["pi"]["stopping"] is True
+    assert detail["pi"]["controls"]["stop"]["enabled"] is False
+    client.portal.call(release.set)
+    stopped = wait(client, task, lambda view: view["pi"]["phase"] == "stopped")
+    assert stopped["hold_reason"] == "Stopped by operator"
+    assert stopped["pi"]["phase"] == "stopped"
+
+
+def test_v2_control_restart_operator_submitted_requires_explicit_resume(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='operator' WHERE task_id=?", (task["id"],))
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["held_from"] = "submitted"
+        state["run_id"] = "1" * 32
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["controls"]["restart"] == {
+        "enabled": False,
+        "kind": None,
+        "reason": "Use /pi/resume with retry_worker after reconciling the Unity outcome",
+    }
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "restart", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 409, result.text
+    assert "Restart is not available" in result.json()["detail"]
+
+    resume = AsyncMock()
+    monkeypatch.setattr(pi_route.pi_workflow, "resume", resume)
+    assert client.post(f"/api/tasks/{task['id']}/pi/resume",
+                       json={"run_id": "1" * 32, "retry_worker": True}).status_code == 202
+    assert resume.await_args.args == (task["id"],)
+    assert resume.await_args.kwargs["run_id"] == "1" * 32
+    assert resume.await_args.kwargs["retry_worker"] is True
+
+
+def test_v2_stop_during_remote_check_does_not_start_pi_or_overwrite(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_remote(url, branch):
+        if branch == "main":
+            return MAIN
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("release timeout")
+        return None
+
+    model = AsyncMock(return_value={"sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"]})
+    monkeypatch.setattr(pi_route, "remote_head", blocking_remote)
+    monkeypatch.setattr(pi_route.pi_workflow, "model", model)
+
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert started.wait(5), "remote branch check did not start"
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["phase"] == "plan"
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "stop", "status": "deferred"}
+    release.set()
+    stopped = wait(client, task, lambda view: view["pi"]["phase"] == "stopped")
+    assert stopped["hold_reason"] == "Stopped by operator"
+    assert stopped["pi"]["stopping"] is False
+    model.assert_not_awaited()
+
+
+def test_job_done_callback_releases_a_task_cancelled_before_start(monkeypatch):
+    workflow = pi_route.PiWorkflow()
+    started = False
+
+    async def fake_drive(task_id):
+        nonlocal started
+        started = True
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(workflow, "drive", fake_drive)
+
+    async def scenario():
+        job = workflow._start_job(99)
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+        assert started is False
+        assert 99 not in workflow.jobs
+
+    asyncio.run(scenario())
+
+
+def test_v2_dispatch_stop_continue_never_reuses_a_stale_checkpoint(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stale = queued["pi"]["checkpoint"]
+
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": stale})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "stopped"
+
+    resumed = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "continue", "checkpoint": detail["pi"]["checkpoint"]})
+    assert resumed.status_code == 202, resumed.text
+    requeued = client.get(f"/api/tasks/{task['id']}").json()
+    assert requeued["pi"]["phase"] == "dispatch"
+    assert requeued["pi"]["checkpoint"] != stale
+
+    stale_resp = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": stale})
+    assert stale_resp.status_code == 409
+    assert "Checkpoint changed" in stale_resp.json()["detail"]

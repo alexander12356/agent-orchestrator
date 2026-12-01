@@ -4,7 +4,27 @@ export type ModelConfig = { cli: 'claude' | 'codex' | 'gemini' | 'aider' | 'kimi
 export type Agent = { id: number; name: string; avatar_url: string; role_prompt: string; concurrency_limit: number; primary_config: ModelConfig; fallback_configs: ModelConfig[]; fallback_triggers: { rate_limit: boolean; exit_code: boolean; timeout: boolean; timeout_minutes: number } };
 export type Dependency = { id: number; title: string; merged_to_main: boolean };
 export type PiAgent = { id: string; type: string; parent_id?: string | null };
-export type PiTask = { phase: string; sha?: string | null; approved_sha?: string | null; run_id?: string | null; questions?: string[] | null; server_agents: PiAgent[]; worker_agents: PiAgent[] };
+export type PiAnswer = { questions: string[]; answer: string };
+export type PiSubagentUsage = { input: number; output: number; cache_read: number; cache_write: number; total_tokens: number; source?: 'messages' | 'terminal' };
+export type PiSubagent = {
+  id: string;
+  type: string;
+  parent_id?: string | null;
+  status?: string | null;
+  depth?: number | null;
+  model?: string | null;
+  thinking?: string | null;
+  requested_thinking?: string | null;
+  started_at?: number | null;
+  completed_at?: number | null;
+  usage?: PiSubagentUsage | null;
+  source?: 'server' | 'worker';
+  run_id?: string | null;
+  child_id?: string | null;
+};
+export type PiControlState = { enabled: boolean; kind?: 'immediate' | 'deferred' | 'resume' | 'replan' | 'retry_worker' | null; reason?: string | null };
+export type PiControls = { stop: PiControlState; continue: PiControlState; restart: PiControlState };
+export type PiTask = { phase: string; route_version?: number; sha?: string | null; approved_sha?: string | null; run_id?: string | null; questions?: string[] | null; answers?: PiAnswer[] | null; server_agents: PiAgent[]; worker_agents: PiAgent[]; subagents?: PiSubagent[]; checkpoint?: string | null; controls?: PiControls | null; stopping?: boolean | null };
 export type Task = { execution_mode?: "pi"; pi_available?: boolean; pi?: PiTask; id: number; title: string; description: string; external_issue_id?: string; external_issue_key?: string; external_issue_url?: string; project?: string; milestone?: string; sprint?: string; repository_url?: string; current_stage: number; status: string; branch_name: string; pr_url?: string; worktree_path?: string; merged_to_main: boolean; stage_agents: Record<number, number>; dependencies: Dependency[]; current_agent?: Agent; total_tokens: number; input_tokens?: number; cache_tokens?: number; output_tokens?: number; usage_partial?: boolean; token_budget?: number | null; token_budget_effective?: number; hold_reason?: string | null; doc_returns?: number; code_returns?: number; runs?: StageRun[]; documentation_usage?: DocumentationUsage | null; created_at: string };
 export type StageRun = { id: number; task_id: number; stage: number; attempt: number; agent_id?: number; cli_used?: string; model_used?: string; sent_prompt?: string | null; is_fallback: boolean; artifact_path?: string; input_tokens: number; output_tokens: number; cache_tokens: number; tokens_estimated: boolean; usage_partial?: boolean; status: string; started_at: string; finished_at?: string; error?: string };
 export type DocumentationLaunch = {

@@ -912,15 +912,24 @@ class UnityWorker:
         journal = directory / f"{run_id}.json"
         reply = {"type": PI_RESULT, **ids}
         roster: asyncio.Queue = asyncio.Queue(maxsize=1)
+        latest = {"active_agents": [], "subagents": []}
 
-        def on_roster(agents):
+        def push_roster():
             if roster.full():
                 roster.get_nowait()
-            roster.put_nowait([asdict(agent) for agent in agents])
+            roster.put_nowait({**latest})
+
+        def on_roster(agents):
+            latest["active_agents"] = [asdict(agent) for agent in agents]
+            push_roster()
+
+        def on_subagents(agents):
+            latest["subagents"] = [asdict(agent) for agent in agents]
+            push_roster()
 
         async def publish_roster():
             while True:
-                await self.send({"type": PI_ROSTER, **ids, "active_agents": await roster.get()})
+                await self.send({"type": PI_ROSTER, **ids, **(await roster.get())})
 
         def record(data):
             temp = journal.with_suffix(".tmp")
@@ -957,11 +966,15 @@ class UnityWorker:
             )
             publisher = asyncio.create_task(publish_roster())
             try:
-                result = await run_pi(path, prompt, config=self.pi_config, on_active_agents=on_roster)
+                result = await run_pi(path, prompt, config=self.pi_config,
+                                      on_active_agents=on_roster, on_subagents=on_subagents)
             finally:
                 publisher.cancel()
                 await asyncio.gather(publisher, return_exceptions=True)
-                await self.send({"type": PI_ROSTER, **ids, "active_agents": []})
+                # active_agents is cleared only when the run is actually over;
+                # the final subagent ledger is retained for backend projection.
+                await self.send({"type": PI_ROSTER, **ids,
+                                 "active_agents": [], "subagents": latest["subagents"]})
             if (result.disposition != "started" or result.error or result.stop_reason != "stop"
                     or result.active_agents or not result.text.strip()):
                 raise RuntimeError("Pi did not complete implementation")
