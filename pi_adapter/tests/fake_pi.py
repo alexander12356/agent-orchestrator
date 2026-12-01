@@ -4,8 +4,16 @@ import time
 from pathlib import Path
 
 mode = sys.argv[1]
-assert sys.argv[2:8] == ["--mode", "rpc", "--no-session", "--model", "fake/model", "--extension"]
-assert Path(sys.argv[8]).is_file()
+argv = sys.argv[2:]
+assert argv[:2] == ["--mode", "rpc"]
+rest = argv[2:]
+if rest[:1] == ["--no-session"]:
+    rest = rest[1:]
+elif rest[:1] == ["--session"]:
+    assert rest[1] == "11111111-1111-4111-8111-111111111111"
+    rest = rest[2:]
+assert rest[:3] == ["--model", "fake/model", "--extension"]
+assert Path(rest[3]).is_file()
 assert Path("checkout-marker").is_file()
 assert not any(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
 
@@ -34,6 +42,9 @@ def status_v2(payload):
 
 
 request = recv()
+if request.get("type") == "get_state":
+    reply(request, sessionId="11111111-1111-4111-8111-111111111111", sessionFile="session.jsonl")
+    request = recv()
 assert request == {"id": "prompt", "type": "prompt", "message": "Line 1\nЮнити \u2028 Line 2"}
 if mode == "exit":
     print("fake startup failure", file=sys.stderr)

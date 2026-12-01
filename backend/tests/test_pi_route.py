@@ -155,6 +155,23 @@ def test_question_survives_recovery_and_webhook_correlates(client, harness):
     pi_route.publish_questions.assert_awaited_once()
 
 
+def test_usage_limit_resumes_the_same_pi_session(client, harness):
+    task = create(client, "Limit", route_version=1)
+    held = phase(client, task, "operator")
+    assert held["pi"]["resume_session"] is True
+    assert "usage limit" in held["hold_reason"]
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert state["pi_session"]["id"] == "11111111-1111-4111-8111-111111111111"
+    assert state["pi_session"]["phase"] == "plan"
+    stamp = Path(state["pi_session"]["scratch"]) / "checkout" / "same-session"
+    assert stamp.read_text() == "kept"
+    assert client.post(f"/api/tasks/{task['id']}/pi/resume", json={}).status_code == 202
+    phase(client, task, "dispatch")
+    assert not stamp.exists()
+
+
 def test_disconnect_holds_and_present_remote_head_does_not_retry(client, harness):
     task = create(client, route_version=1)
     phase(client, task, "dispatch")
@@ -542,6 +559,32 @@ def test_v2_control_restart_replans_operator_checkpoint(client, harness, monkeyp
     resume.assert_awaited_once_with(task["id"], replan=True)
 
 
+def test_v2_control_continue_resumes_usage_limit_session(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='operator' WHERE task_id=?", (task["id"],))
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["held_from"] = "plan"
+        state["pi_session"] = {"id": "11111111-1111-4111-8111-111111111111",
+                              "scratch": "/tmp/orchestrator-pi-test", "phase": "plan"}
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["resume_session"] is True
+    assert view["pi"]["controls"]["continue"] == {"enabled": True, "kind": "resume", "reason": None}
+    resume = AsyncMock()
+    monkeypatch.setattr(pi_route.pi_workflow, "resume", resume)
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "continue", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "continue", "status": "resumed"}
+    resume.assert_awaited_once_with(task["id"])
+
+
 def test_v2_control_stop_plan_is_deferred_and_stops_at_boundary(client, harness, monkeypatch):
     schedule = pi_route.pi_workflow.schedule
     pi_route.pi_workflow.schedule = lambda: None
@@ -552,7 +595,7 @@ def test_v2_control_stop_plan_is_deferred_and_stops_at_boundary(client, harness,
     release = asyncio.Event()
     started = threading.Event()
 
-    async def slow_model(task_id, checkout, prompt, *, unity=None):
+    async def slow_model(task_id, checkout, prompt, *, unity=None, session_id=None, persist_session=False):
         started.set()
         await release.wait()
         return {"sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"]}

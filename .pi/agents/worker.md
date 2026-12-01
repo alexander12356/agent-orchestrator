@@ -1,7 +1,7 @@
 ---
 name: worker
 description: Реализует задачу по спецификации и плану и проверяет результат
-model: openai-codex/gpt-6.2-sol
+model: deepseek/deepseek-v4-pro
 thinking: low
 tools: read, write, edit, bash, grep, find
 skills: false

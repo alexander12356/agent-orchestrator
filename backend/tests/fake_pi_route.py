@@ -23,9 +23,27 @@ def roster(rows):
     emit(type="extension_ui_request", method="setStatus", statusKey="orchestrator.subagents.v1", statusText=json.dumps(rows))
 
 
+SESSION = "11111111-1111-4111-8111-111111111111"
 assert Path("checkout-marker").is_file()
 request = read()
+if request.get("type") == "get_state":
+    response(request, sessionId=SESSION, sessionFile="session.jsonl")
+    request = read()
 prompt = request["message"]
+if prompt.startswith("The provider usage limit"):
+    assert "--session" in sys.argv and Path("same-session").read_text() == "kept"
+    result = {"plan": "implement feature"}
+    response(request, disposition="started")
+    emit(type="agent_settled")
+    response(read(), messages=[dict(role="assistant", stopReason="stop", content=[dict(type="text", text=json.dumps(result))])])
+    raise SystemExit(0)
+if prompt.startswith("Plan the") and '"title": "Limit"' in prompt and "--session" not in sys.argv:
+    Path("same-session").write_text("kept")
+    response(request, disposition="started")
+    emit(type="agent_settled")
+    response(read(), messages=[dict(role="assistant", stopReason="error",
+        errorMessage="Codex error: The usage limit has been reached", content=[])])
+    raise SystemExit(0)
 response(request, disposition="started")
 if prompt.startswith("You are the Pi orchestrator"):
     context = json.loads(prompt.split("Context data:\n")[1])

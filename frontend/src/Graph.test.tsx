@@ -122,6 +122,27 @@ it('shows task-bound Pi status and both rosters, clearing them when the operatio
   expect(screen.getByRole('status')).toHaveTextContent('Ожидание оператора');
   expect(screen.queryByText(/srv-1|unity-1/)).not.toBeInTheDocument();
   expect(screen.getAllByText('Нет активных субагентов')).toHaveLength(2);
+  expect(screen.queryByRole('button', { name: 'Продолжить сессию' })).not.toBeInTheDocument();
+});
+
+it('continues the same Pi session after a usage limit', async () => {
+  const task: Task = {
+    id: 7, title: 'Pi task', status: 'needs_human', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-7', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    hold_reason: 'Pi usage limit reached during plan',
+    pi: { phase: 'operator', resume_session: true, server_agents: [], worker_agents: [] },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify}/>);
+  fireEvent.click(screen.getByRole('button', { name: 'Продолжить сессию' }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Сессия Pi продолжена'));
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/7/pi/resume', expect.objectContaining({ method: 'POST', body: '{}' }));
+  expect(notify).toHaveBeenCalledWith('Сессия Pi продолжена');
+  expect(reload).toHaveBeenCalled();
 });
 
 it('renders Pi v2 stages, PR result and published questions with accepted answers', () => {

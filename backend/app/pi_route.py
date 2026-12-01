@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +31,7 @@ PI_PHASES = {
     "done": (5, "pi_pr_ready"),
 }
 RUNNABLE = {"plan", "plan_review", "dispatch", "review", "pr"}
+SESSION_PHASES = {"plan", "plan_review", "review"}
 PI_ROUTE_VERSION = 2
 SUPPORTED_PI_ROUTE_VERSIONS = frozenset({1, 2})
 V2_PLAN_PROMPT = (
@@ -53,6 +55,18 @@ V2_PLAN_PROMPT = (
     "blocker stops planning. The planner assessment must cover affected modules, contracts, data, "
     "Unity, verified facts and assumptions, the test to run, confidence and reasons. Context data:\n"
 )
+_SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SCRATCH = re.compile(r"orchestrator-pi-[a-z0-9_]{8}")
+_USAGE_LIMIT = re.compile(r"usage limit|rate limit", re.I)
+_CONTINUE = (
+    "The provider usage limit has been restored. Continue this same session from the interrupted turn. "
+    "Do not repeat completed reads. Finish the original instruction and return the same raw JSON."
+)
+
+
+class PiUsageLimit(Exception):
+    def __init__(self, session_id: str):
+        self.session_id = session_id
 
 
 def route_version(state: dict) -> int:
@@ -62,10 +76,37 @@ def route_version(state: dict) -> int:
     return value
 
 
+def _scratch_parent(path: Path) -> bool:
+    try:
+        return (not path.is_symlink() and _SCRATCH.fullmatch(path.name) is not None
+                and path.parent.resolve() == Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        return False
+
+
 def new_scratch() -> Path:
     parent = Path(tempfile.mkdtemp(prefix="orchestrator-pi-"))
     os.chmod(parent, 0o700)
     return parent
+
+
+def open_scratch(parent: Path) -> Path:
+    if not _scratch_parent(parent):
+        raise ValueError("Invalid Pi scratch")
+    checkout = parent / "checkout"
+    if checkout.is_symlink() or not checkout.is_dir():
+        raise ValueError("Pi scratch checkout is missing")
+    os.chmod(parent, 0o700)
+    return checkout
+
+
+def discard_pi_session(state: dict) -> None:
+    saved = state.pop("pi_session", None)
+    scratch = saved.get("scratch") if isinstance(saved, dict) else None
+    if isinstance(scratch, str):
+        parent = Path(scratch)
+        if _scratch_parent(parent):
+            shutil.rmtree(parent, ignore_errors=True)
 
 
 def pin(conn, task, url: str):
@@ -169,12 +210,14 @@ class PiWorkflow:
             return None
         state = json.loads(row["state"])
         run_id = state.get("run_id")
+        saved = state.get("pi_session")
         version = route_version(state)
         published = row["phase"] == "question" or state.get("question_id") is not None
         return dict(phase=row["phase"], route_version=version, sha=state.get("sha"),
                     approved_sha=state.get("approved_sha"), run_id=run_id,
                     questions=state.get("questions") if published else None,
                     answers=state.get("answers") if published else None,
+                    resume_session=row["phase"] == "operator" and isinstance(saved, dict),
                     server_agents=self.rosters.get(task_id, []) if row["phase"] in RUNNABLE | {"submitted"} else [],
                     worker_agents=pi_worker_transport.active_agents.get(run_id, []) if row["phase"] == "submitted" else [],
                     subagents=self.subagent_view(task_id, state, run_id),
@@ -213,6 +256,8 @@ class PiWorkflow:
     @staticmethod
     def _continue_capability(phase, state):
         prior = state.get("held_from")
+        if phase == "operator" and prior in SESSION_PHASES and isinstance(state.get("pi_session"), dict):
+            return dict(enabled=True, kind="resume", reason=None)
         if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
             return dict(enabled=True, kind="resume", reason=None)
         if phase == "operator" and prior == "submitted":
@@ -326,6 +371,7 @@ class PiWorkflow:
         return None
 
     def _apply_stop(self, task_id, state, phase, reason):
+        discard_pi_session(state)
         state["held_from"] = phase
         state.pop("stop_requested", None)
         state.pop("stop_reason", None)
@@ -353,6 +399,10 @@ class PiWorkflow:
             return await self._control_stop(task_id, phase, state, original)
 
         if action == "continue":
+            if (phase == "operator" and prior in SESSION_PHASES
+                    and isinstance(state.get("pi_session"), dict)):
+                await self.resume(task_id)
+                return dict(action=action, status="resumed")
             if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
                 with transaction() as conn:
                     current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -376,6 +426,7 @@ class PiWorkflow:
                     if not current or current["phase"] != phase or current["state"] != original:
                         raise ValueError("Checkpoint changed; refresh and try again")
                     restarted = json.loads(current["state"])
+                    discard_pi_session(restarted)
                     restarted.pop("held_from", None)
                     restarted.pop("stop_requested", None)
                     restarted.pop("stop_reason", None)
@@ -448,6 +499,7 @@ class PiWorkflow:
                     if not held.get("stop_requested"):
                         continue
                     held["held_from"] = phase
+                    discard_pi_session(held)
                     self._save(conn, task_id, "stopped", held,
                                reason=held.get("stop_reason") or "Stopped at a safe boundary")
                 continue
@@ -473,16 +525,19 @@ class PiWorkflow:
         self.server_run.clear()
         self.stops.clear()
 
-    async def model(self, task_id, checkout, prompt, *, unity=None):
+    async def model(self, task_id, checkout, prompt, *, unity=None, session_id=None, persist_session=False):
         from pi_adapter import PiConfig, run_pi
 
         try:
             tools = "run_unity_worker" if unity is not None else "read,grep,find,ls,Agent,get_subagent_result"
             cfg = PiConfig(command=(*settings.pi_command, "--tools", tools),
                            aliases={"balanced": settings.pi_model}, timeout=settings.pi_timeout)
-            result = await run_pi(checkout, prompt, config=cfg, on_unity_request=unity,
+            result = await run_pi(checkout, prompt, config=cfg, on_unity_request=unity, session_id=session_id,
+                                  persist_session=persist_session,
                                   on_active_agents=lambda agents: self.rosters.update({task_id: [asdict(a) for a in agents]}),
                                   on_subagents=lambda agents: self.subagents.update({task_id: [asdict(a) for a in agents]}))
+            if result.error and _USAGE_LIMIT.search(result.error):
+                raise PiUsageLimit(result.session_id or "")
             if result.disposition != "started" or result.error or result.stop_reason != "stop" or result.active_agents:
                 raise ValueError("Pi did not finish cleanly")
             if unity is None:
@@ -543,7 +598,11 @@ class PiWorkflow:
                 self.save(task_id, "done", state, pr_url=pr_url)
             return
 
-        if phase == "plan" or "guard" not in state:
+        saved = state.get("pi_session")
+        resuming = (phase in SESSION_PHASES and isinstance(saved, dict) and saved.get("phase") == phase
+                    and isinstance(saved.get("id"), str) and _SESSION_ID.fullmatch(saved["id"])
+                    and isinstance(saved.get("scratch"), str))
+        if not resuming and (phase == "plan" or "guard" not in state):
             tip = await asyncio.to_thread(remote_head, url, branch)
             base = tip or await asyncio.to_thread(remote_head, url, "main")
             if not base:
@@ -561,26 +620,51 @@ class PiWorkflow:
             self.save(task_id, phase, state)
             await self.dispatch_v2(task, state)
             return
+        if resuming:
+            parent = Path(saved["scratch"])
+            path = open_scratch(parent)
+            session_id = saved["id"]
+        else:
+            if saved:
+                discard_pi_session(state)
+            parent = new_scratch()
+            path = parent / "checkout"
+            session_id = None
+        kept = False
 
-        with tempfile.TemporaryDirectory(prefix="orchestrator-pi-") as directory:
-            path = Path(directory) / "checkout"
+        def stop_if_requested(current_phase):
+            nonlocal kept
+            reason = self._stop_requested(task_id)
+            if reason is None:
+                return False
+            self._apply_stop(task_id, state, current_phase, reason)
+            kept = False
+            return True
 
-            def stop_if_requested(current_phase):
-                reason = self._stop_requested(task_id)
-                if reason is None:
-                    return False
-                self._apply_stop(task_id, state, current_phase, reason)
-                return True
+        def hold_limit(exc: PiUsageLimit):
+            nonlocal kept
+            if stop_if_requested(phase):
+                return
+            if phase not in SESSION_PHASES or not _SESSION_ID.fullmatch(exc.session_id):
+                raise ValueError("Pi usage limit did not leave a resumable session") from exc
+            state["held_from"] = phase
+            state["pi_session"] = {"id": exc.session_id, "scratch": str(parent), "phase": phase}
+            self.save(task_id, "operator", state, reason=(
+                f"Pi usage limit reached during {phase}. Resume continues this Pi session after the limit resets."))
+            kept = True
 
+        try:
             if stop_if_requested(phase):
                 return
             self.save(task_id, phase, state)
-            await asyncio.to_thread(restore_checkout, url, ref, sha, path)
+            if not resuming:
+                await asyncio.to_thread(restore_checkout, url, ref, sha, path)
             if stop_if_requested(phase):
                 return
             context = dumps(dict(title=task["title"], description=task["description"], sha=sha,
                                  plan=state.get("plan"), feedback=state.get("plan_feedback"), answers=state.get("answers", []),
                                  worker=state.get("worker_result")))
+            persist = session_id is None and phase in SESSION_PHASES
 
             async def call(prompt):
                 if stop_if_requested(phase):
@@ -588,21 +672,23 @@ class PiWorkflow:
                 run_id = uuid4().hex
                 self.server_run[task_id] = run_id
                 try:
-                    value = await self.model(task_id, path, prompt)
-                except Exception:
+                    value = await self.model(task_id, path, prompt, session_id=session_id, persist_session=persist)
+                except PiUsageLimit as exc:
                     self.record_server_subagents(task_id, state, run_id)
-                    raise
+                    hold_limit(exc)
+                    return None
                 self.record_server_subagents(task_id, state, run_id)
+                state.pop("pi_session", None)
                 return value
 
             if version >= 2:
                 if phase == "plan":
-                    await self.plan_v2(task, state, context, call, stop=stop_if_requested)
+                    await self.plan_v2(task, state, context, call, resuming, stop=stop_if_requested)
                 else:
                     raise ValueError(f"Unsupported Pi v2 phase: {phase}")
-                return
-            if phase == "plan":
-                result = await call("Plan the Unity task. Use planner/scout subagents when available. "
+            elif phase == "plan":
+                result = await call(_CONTINUE if resuming else
+                    "Plan the Unity task. Use planner/scout subagents when available. "
                     'Do not implement. Wait for all subagents. Return raw JSON {"plan":"..."} or '
                     '{"questions":["..."]} for unresolved requirements only. Context data:\n' + context)
                 if result is None:
@@ -616,7 +702,8 @@ class PiWorkflow:
                     raise ValueError("Invalid plan result")
             elif phase == "plan_review":
                 digest = hashlib.sha256(state["plan"].encode()).hexdigest()
-                result = await call("Independently review this exact plan; use auditor subagents when available. "
+                result = await call(_CONTINUE if resuming else
+                    "Independently review this exact plan; use auditor subagents when available. "
                     "Wait for all subagents. Return raw JSON with decision approve or revise, notes string, "
                     f"and subject equal to this plan digest: {digest}. For unresolved requirements instead return "
                     '{"questions":["..."]}. Context data:\n' + context)
@@ -634,9 +721,10 @@ class PiWorkflow:
             elif phase == "review":
                 await asyncio.to_thread(_git, ["merge-base", "--is-ancestor", guard["base"], sha], path)
                 diff = await asyncio.to_thread(_git, ["diff", "--no-ext-diff", "refs/pi/main...HEAD", "--"], path)
-                diff_path = Path(directory) / "review.diff"
+                diff_path = parent / "review.diff"
                 diff_path.write_text(diff, encoding="utf-8")
-                result = await call(f"Independently review the exact pushed SHA {sha} against "
+                result = await call(_CONTINUE if resuming else
+                    f"Independently review the exact pushed SHA {sha} against "
                     f"the approved plan. Read the diff at {diff_path} and inspect this detached checkout. "
                     "Use auditor subagents when available and wait for them. Return raw JSON with decision "
                     f"approve or revise, a notes string and subject equal to {sha}. Context data:\n{context}")
@@ -651,6 +739,9 @@ class PiWorkflow:
                 else:
                     state["guard"] = dict(repo=state["repo"], base=sha, branch_exists=True)
                     self.revise(task_id, state, "review_notes", result["notes"], "dispatch")
+        finally:
+            if not kept:
+                shutil.rmtree(parent, ignore_errors=True)
 
     @staticmethod
     def valid_v2_plan(result):
@@ -679,9 +770,9 @@ class PiWorkflow:
             parts.append("# Verification\n" + "\n".join(f"- {item}" for item in state["checks"]))
         return "\n\n".join(parts)
 
-    async def plan_v2(self, task, state, context, call, stop=None):
+    async def plan_v2(self, task, state, context, call, resuming, stop=None):
         task_id = task["id"]
-        result = await call(V2_PLAN_PROMPT + context)
+        result = await call(_CONTINUE if resuming else V2_PLAN_PROMPT + context)
         if stop is not None and stop("plan"):
             return
         if result is None:
@@ -900,6 +991,7 @@ class PiWorkflow:
             phase = "question"
         elif (replan and prior in {"plan", "plan_review", "dispatch"} and not state.get("sha")
               and not any((run_id, confirmed_sha, question_id, retry_worker))):
+            discard_pi_session(state)
             phase = "plan"
         elif prior in RUNNABLE and not replan and not retry_worker and run_id is None and confirmed_sha is None and question_id is None:
             phase = prior

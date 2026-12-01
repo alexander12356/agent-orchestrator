@@ -1,9 +1,9 @@
 ---
 name: scout
 description: Находит в репозитории факты для спецификаций и планов реализации
-model: openai-codex/gpt-6.2-sol
+model: deepseek/deepseek-flash
 thinking: low
-tools: read, grep, find
+tools: read, grep, find, bash
 skills: false
 extensions: false
 inherit_context: false

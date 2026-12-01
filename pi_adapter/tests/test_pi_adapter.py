@@ -73,3 +73,16 @@ def test_transport_failures(checkout, mode, error):
 def test_unknown_alias_rejected_before_launch(checkout):
     with pytest.raises(ValueError, match="Unknown Pi model alias"):
         run(checkout, "ok", alias="missing")
+
+
+def test_persisted_session_can_be_resumed(checkout):
+    session = "11111111-1111-4111-8111-111111111111"
+    assert run(checkout, "ok", persist_session=True).session_id == session
+    assert run(checkout, "ok", session_id=session).session_id == session
+
+
+def test_invalid_session_is_rejected_before_launch(checkout):
+    with pytest.raises(ValueError, match="Invalid Pi session id"):
+        run(checkout, "ok", session_id="../session")
+    with pytest.raises(ValueError, match="does not start a new session"):
+        run(checkout, "ok", session_id="11111111-1111-4111-8111-111111111111", persist_session=True)

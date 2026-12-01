@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping
@@ -51,6 +52,7 @@ class PiResult:
     error: str | None
     # None means no roster was reported; () means available but empty.
     active_agents: tuple[ActiveAgent, ...] | None
+    session_id: str | None = None
     # None means no subagent ledger was reported; () means available but empty.
     subagents: tuple[Subagent, ...] | None = None
 
@@ -72,6 +74,7 @@ _SUBAGENT_STATUS_KEY = "orchestrator.subagents.v2"
 _BRIDGE = Path(__file__).resolve().with_name("subagent_status.ts")
 _UNITY_TOOL = Path(__file__).resolve().with_name("unity_tool.ts")
 _UNITY_REQUEST = "orchestrator.unity.run.v1"
+_SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def _parse_int(value):
@@ -138,8 +141,14 @@ async def run_pi(
     on_active_agents: Callable[[tuple[ActiveAgent, ...]], None] | None = None,
     on_subagents: Callable[[tuple[Subagent, ...]], None] | None = None,
     on_unity_request: Callable[[], Awaitable[str]] | None = None,
+    session_id: str | None = None,
+    persist_session: bool = False,
 ) -> PiResult:
-    """Run in a trusted checkout. Roster callbacks are synchronous and must not block."""
+    """Run in a trusted checkout. Roster callbacks are synchronous and must not block.
+
+    The default is ephemeral. ``persist_session`` keeps a Pi session file so a later
+    call can pass that ``session_id`` and continue the same conversation.
+    """
     config = config or PiConfig()
     selected = config.default_alias if alias is None else alias
     model = config.aliases.get(selected)
@@ -147,7 +156,12 @@ async def run_pi(
         raise ValueError(f"Unknown Pi model alias: {selected!r}")
     if not config.command or config.timeout <= 0 or config.shutdown_timeout <= 0:
         raise ValueError("Pi command and positive deadlines are required")
-    args = [*config.command, "--mode", "rpc", "--no-session", "--model", model]
+    if session_id is not None and persist_session:
+        raise ValueError("Pi session resume does not start a new session")
+    if session_id is not None and not _SESSION_ID.fullmatch(session_id):
+        raise ValueError("Invalid Pi session id")
+    session_args = ["--session", session_id] if session_id else ([] if persist_session else ["--no-session"])
+    args = [*config.command, "--mode", "rpc", *session_args, "--model", model]
     if config.subagent_status:
         args.extend(("--extension", str(_BRIDGE)))
     if on_unity_request is not None:
@@ -244,7 +258,25 @@ async def run_pi(
             raise PiError(f"Pi {command} returned invalid data")
         return data
 
+    async def session_state():
+        if session_id is None and not persist_session:
+            return None
+        await send({"id": "state", "type": "get_state"})
+        while True:
+            record = await read()
+            if record["type"] == "response" and record.get("id") == "state":
+                data = response(record, "get_state")
+                found = data.get("sessionId")
+                if not isinstance(found, str) or not _SESSION_ID.fullmatch(found):
+                    raise PiError("Invalid Pi session id")
+                if session_id is not None and found != session_id:
+                    raise PiError("Pi opened a different session")
+                if not isinstance(data.get("sessionFile"), str) or not data["sessionFile"]:
+                    raise PiError("Pi did not persist the session")
+                return found
+
     async def exchange():
+        found = await session_state()
         await send({"id": "prompt", "type": "prompt", "message": prompt})
         disposition = None
         settled = None
@@ -258,7 +290,7 @@ async def run_pi(
             elif record["type"] == "agent_settled":
                 settled = record
         if disposition == "handled":
-            return PiResult(disposition, "", None, None, roster, subagents)
+            return PiResult(disposition, "", None, None, roster, found, subagents)
 
         await send({"id": "messages", "type": "get_messages"})
         while True:
@@ -278,7 +310,7 @@ async def run_pi(
         error = final.get("errorMessage")
         if any(value is not None and not isinstance(value, str) for value in (reason, error)):
             raise PiError("Invalid Pi assistant stop reason or error")
-        return PiResult(disposition, text, reason, error, roster, subagents)
+        return PiResult(disposition, text, reason, error, roster, found, subagents)
 
     async def drain_stdout():
         while await stdout.read(65536):
