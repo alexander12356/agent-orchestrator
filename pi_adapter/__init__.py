@@ -9,7 +9,15 @@ from typing import Awaitable, Callable, Mapping
 
 
 class PiError(RuntimeError):
-    """Process or RPC protocol failure (as opposed to a model result)."""
+    """Process or RPC protocol failure (as opposed to a model result).
+
+    ``reason`` is an optional sanitized signal (``"timeout"``) so callers never
+    have to parse a human-readable duration or diagnostics to classify a run.
+    """
+
+    def __init__(self, message: str, *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -45,6 +53,19 @@ class Subagent:
 
 
 @dataclass(frozen=True)
+class RootSnapshot:
+    """The parent Pi's own telemetry for one run (children excluded)."""
+
+    status: str | None = None
+    model: str | None = None
+    thinking: str | None = None
+    requested_thinking: str | None = None
+    started_at: int | None = None
+    completed_at: int | None = None
+    usage: SubagentUsage | None = None
+
+
+@dataclass(frozen=True)
 class PiResult:
     disposition: str
     text: str
@@ -55,6 +76,8 @@ class PiResult:
     session_id: str | None = None
     # None means no subagent ledger was reported; () means available but empty.
     subagents: tuple[Subagent, ...] | None = None
+    # None means the parent snapshot was unavailable; otherwise the run's own telemetry.
+    root: RootSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +102,19 @@ _SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 
 def _parse_int(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def _parse_str(value):
+    return value if isinstance(value, str) and value else None
+
+
+def _parse_model(value):
+    if isinstance(value, dict):
+        for key in ("id", "name"):
+            parsed = _parse_str(value.get(key))
+            if parsed:
+                return parsed
+    return None
 
 
 def _parse_usage(value):
@@ -140,6 +176,7 @@ async def run_pi(
     alias: str | None = None,
     on_active_agents: Callable[[tuple[ActiveAgent, ...]], None] | None = None,
     on_subagents: Callable[[tuple[Subagent, ...]], None] | None = None,
+    on_root_snapshot: Callable[[RootSnapshot], None] | None = None,
     on_unity_request: Callable[[], Awaitable[str]] | None = None,
     session_id: str | None = None,
     persist_session: bool = False,
@@ -180,6 +217,18 @@ async def run_pi(
     roster: tuple[ActiveAgent, ...] | None = None
     subagents: tuple[Subagent, ...] | None = None
     subagent_revision = -1
+    root: RootSnapshot | None = None
+    last_root_snapshot: RootSnapshot | None = None
+    requested_thinking: str | None = None
+    state_model: str | None = None
+    message_baseline: int | None = None
+
+    def set_root(snapshot: RootSnapshot | None) -> None:
+        nonlocal root, last_root_snapshot
+        root = snapshot
+        if on_root_snapshot is not None and snapshot is not None and snapshot != last_root_snapshot:
+            on_root_snapshot(snapshot)
+            last_root_snapshot = snapshot
 
     async def read_stderr():
         while chunk := await stderr.read(4096):
@@ -198,7 +247,7 @@ async def run_pi(
         await send({"type": "extension_ui_response", "id": request_id, "value": value})
 
     async def read():
-        nonlocal roster, tool_request, subagents, subagent_revision
+        nonlocal roster, tool_request, subagents, subagent_revision, root, last_root_snapshot, requested_thinking
         try:
             line = await stdout.readline()
             if not line:
@@ -208,6 +257,32 @@ async def run_pi(
                 raise ValueError("Expected a typed JSON object")
         except ValueError as exc:
             raise PiError("Invalid Pi RPC record") from exc
+        if record["type"] == "message_start":
+            message = record.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                base = root or RootSnapshot()
+                set_root(replace(base, status="running",
+                                 model=_parse_str(message.get("model")) or _parse_str(message.get("responseModel")) or state_model or base.model,
+                                 thinking=_parse_str(message.get("thinkingLevel")) or _parse_str(message.get("providerThinkingLevel")) or base.thinking,
+                                 requested_thinking=requested_thinking,
+                                 started_at=_parse_int(message.get("timestamp")) or base.started_at))
+        elif record["type"] == "message_update":
+            usage = _parse_usage(record.get("usage"))
+            if usage is not None:
+                base = root or RootSnapshot()
+                set_root(replace(base, status="running", requested_thinking=requested_thinking,
+                                 usage=replace(usage, source="messages")))
+        elif record["type"] == "message_end":
+            message = record.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                usage = _parse_usage(message.get("usage"))
+                base = root or RootSnapshot()
+                set_root(replace(base, status="running",
+                                 model=_parse_str(message.get("model")) or _parse_str(message.get("responseModel")) or state_model or base.model,
+                                 thinking=_parse_str(message.get("thinkingLevel")) or _parse_str(message.get("providerThinkingLevel")) or base.thinking,
+                                 requested_thinking=requested_thinking,
+                                 started_at=base.started_at or _parse_int(message.get("timestamp")),
+                                 usage=replace(usage, source="terminal") if usage is not None else base.usage))
         if record["type"] == "extension_ui_request":
             method = record.get("method")
             if (on_unity_request is not None and tool_request is None and method == "input"
@@ -259,21 +334,26 @@ async def run_pi(
         return data
 
     async def session_state():
-        if session_id is None and not persist_session:
-            return None
+        nonlocal requested_thinking, state_model, message_baseline
         await send({"id": "state", "type": "get_state"})
         while True:
             record = await read()
             if record["type"] == "response" and record.get("id") == "state":
                 data = response(record, "get_state")
                 found = data.get("sessionId")
-                if not isinstance(found, str) or not _SESSION_ID.fullmatch(found):
+                if found is not None and (not isinstance(found, str) or not _SESSION_ID.fullmatch(found)):
                     raise PiError("Invalid Pi session id")
                 if session_id is not None and found != session_id:
                     raise PiError("Pi opened a different session")
-                if not isinstance(data.get("sessionFile"), str) or not data["sessionFile"]:
-                    raise PiError("Pi did not persist the session")
-                return found
+                if persist_session:
+                    if not isinstance(data.get("sessionFile"), str) or not data["sessionFile"]:
+                        raise PiError("Pi did not persist the session")
+                    if not isinstance(found, str) or not _SESSION_ID.fullmatch(found):
+                        raise PiError("Invalid Pi session id")
+                requested_thinking = _parse_str(data.get("thinkingLevel"))
+                state_model = _parse_model(data.get("model"))
+                message_baseline = _parse_int(data.get("messageCount"))
+                return found if (session_id is not None or persist_session) else None
 
     async def exchange():
         found = await session_state()
@@ -300,7 +380,14 @@ async def run_pi(
                 break
         if not isinstance(messages, list) or not all(isinstance(msg, dict) for msg in messages):
             raise PiError("Invalid Pi conversation messages")
-        final = next((msg for msg in reversed(messages) if msg.get("role") == "assistant"), {})
+        current = messages
+        if message_baseline is not None and 0 <= message_baseline <= len(messages):
+            current = messages[message_baseline:]
+        final = next((msg for msg in reversed(current) if msg.get("role") == "assistant"), {})
+        if not final and current is not messages:
+            # A resumed session can include its own assistant turns; fall back to the
+            # authoritative last assistant message only when the baseline had none.
+            final = next((msg for msg in reversed(messages) if msg.get("role") == "assistant"), {})
         content = final.get("content", [])
         if not isinstance(content, list) or not all(isinstance(part, dict) for part in content):
             raise PiError("Invalid Pi assistant content")
@@ -310,7 +397,30 @@ async def run_pi(
         error = final.get("errorMessage")
         if any(value is not None and not isinstance(value, str) for value in (reason, error)):
             raise PiError("Invalid Pi assistant stop reason or error")
-        return PiResult(disposition, text, reason, error, roster, found, subagents)
+        if final:
+            final_usage = _parse_usage(final.get("usage"))
+            if final_usage is not None:
+                final_usage = replace(final_usage, source="terminal")
+            stop_reason = final.get("stopReason")
+            final_error = final.get("errorMessage")
+            if settled.get("aborted") or final_error or stop_reason in ("error", "aborted"):
+                final_status = "failed"
+            elif stop_reason in ("stop", "length", "toolUse"):
+                final_status = "completed"
+            else:
+                final_status = "running"
+            set_root(RootSnapshot(
+                status=final_status,
+                model=_parse_str(final.get("model")) or _parse_str(final.get("responseModel"))
+                    or state_model or (root.model if root else None),
+                thinking=_parse_str(final.get("thinkingLevel")) or _parse_str(final.get("providerThinkingLevel"))
+                    or (root.thinking if root else None),
+                requested_thinking=requested_thinking,
+                started_at=(root.started_at if root else None),
+                completed_at=_parse_int(final.get("timestamp")),
+                usage=final_usage if final_usage is not None else (root.usage if root else None),
+            ))
+        return PiResult(disposition, text, reason, error, roster, found, subagents, root)
 
     async def drain_stdout():
         while await stdout.read(65536):
@@ -358,7 +468,7 @@ async def run_pi(
             pass  # Keep the original failure.
         suffix = diagnostics.decode("utf-8", errors="replace").strip()
         if isinstance(exc, asyncio.TimeoutError):
-            raise PiError(f"Pi RPC deadline exceeded ({config.timeout}s)") from exc
+            raise PiError("Pi RPC deadline exceeded", reason="timeout") from exc
         if isinstance(exc, (PiError, OSError)):
             raise PiError(f"{exc}\n{suffix}" if suffix else str(exc)) from exc
         raise

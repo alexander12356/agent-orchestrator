@@ -731,7 +731,8 @@ async def pi_worker_socket(websocket: WebSocket, authorization: str | None = Hea
         await websocket.close(code=1002, reason='Unsupported Pi Worker protocol')
         return
     await websocket.accept(subprotocol=SUBPROTOCOL)
-    if not pi_worker_transport.attach(websocket, guarded=websocket.headers.get("x-pi-worker-guard") == "1"):
+    if not pi_worker_transport.attach(websocket, guarded=websocket.headers.get("x-pi-worker-guard") == "1",
+                                      capabilities=websocket.headers.get("x-pi-worker-capabilities")):
         await websocket.close(code=1013, reason='Pi Worker already connected')
         return
     try:

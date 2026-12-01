@@ -16,8 +16,8 @@ from uuid import uuid4
 from .config import settings
 from .database import connect, dumps, now, transaction
 from .dispatcher import dispatcher
-from .pi_worker_protocol import SHA, github_repository
-from .pi_worker_transport import PiWorkerUnavailable, pi_worker_transport
+from .pi_worker_protocol import QUESTION, SHA, github_repository
+from .pi_worker_transport import WORKER_FAILURE_REASONS, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 from .repo import _git
 from .tracker import BOT_PREFIXES, fetch_chat_message, find_reply, publish_questions
 
@@ -28,10 +28,11 @@ PI_PHASES = {
     "dispatch": (3, "pi_waiting_worker"), "submitted": (3, "pi_running"),
     "review": (4, "pi_running"), "pr": (4, "pi_running"),
     "publishing_question": (0, "pi_running"), "question": (0, "waiting_answer"),
+    "resolve_question": (0, "pi_running"),
     "operator": (0, "needs_human"), "stopping": (0, "needs_human"), "stopped": (0, "needs_human"),
     "done": (5, "pi_pr_ready"),
 }
-RUNNABLE = {"plan", "plan_review", "dispatch", "review", "pr"}
+RUNNABLE = {"plan", "plan_review", "dispatch", "review", "pr", "resolve_question", "publishing_question"}
 SESSION_PHASES = {"plan", "plan_review", "review"}
 PI_ROUTE_VERSION = 2
 SUPPORTED_PI_ROUTE_VERSIONS = frozenset({1, 2})
@@ -51,14 +52,19 @@ V2_PLAN_PROMPT = (
     "optional child of this same session, decided by you from planner's structured assessment: invoke it "
     "at most once and apply at most one round of fixes; if a blocker remains after that, return it as a "
     "blocker. Keep your own output at the planning and documentation level and do not edit source, "
-    "script or asset files yourself. If the allowed task is documentation that genuinely needs an "
-    "executor, delegate only that concrete change to a worker subagent: worker-fast for small, fully "
-    "specified local assignments and worker for complex or multi-module ones. A worker never replaces "
-    "scout, planner or reviewer duties. If a delegated assignment is blocked or turns out larger than "
-    "specified, take back the concrete blocker with the facts already verified instead of repeating the "
-    "investigation. Do not run roles as a mandatory pass, do not implement code, do not duplicate your "
-    "subagents' work, and wait for every invoked subagent. Return raw JSON in exactly one of these "
-    "shapes: "
+    "script or asset files yourself. Delegate documentation work like this. A simple, clearly "
+    "understandable documentation assignment goes straight to worker-fast. A complex documentation "
+    "assignment goes to the normal worker only for the verifiable skeleton it really needs: the "
+    "contracts, joints and checkable structure of that documentation; then hand the isolated "
+    "remaining assignments to worker-fast. Routine edits stay with worker-fast itself. If worker-fast "
+    "needs a different contract or joint, it does not change it and returns a concrete blocker with "
+    "path/symbol, expected/actual, evidence and the minimal change; you verify those facts, pass only "
+    "the affected joint to the normal worker, and worker-fast continues with the rest. A worker never "
+    "replaces scout, planner or reviewer duties. If a delegated assignment is blocked or turns out "
+    "larger than specified, take back the concrete blocker with the facts already verified instead of "
+    "repeating the investigation. Do not run roles as a mandatory pass, do not implement code, do not "
+    "duplicate your subagents' work, and wait for every invoked subagent. Return raw JSON in exactly "
+    "one of these shapes: "
     '{"sdd":"...","plan":"...","criteria":["..."],"checks":["..."]} for a runnable task, '
     '{"questions":["..."]} for unresolved product requirements, or {"blocker":"..."} when a human '
     "blocker stops planning. The planner assessment must cover affected modules, contracts, data, "
@@ -71,6 +77,62 @@ _CONTINUE = (
     "The provider usage limit has been restored. Continue this same session from the interrupted turn. "
     "Do not repeat completed reads. Finish the original instruction and return the same raw JSON."
 )
+QUESTION_LIMIT = 500  # longest question text that may be published to YouGile
+ANSWER_LIMIT = 2000  # longest accepted answer carried back as bundle data
+# A question may quote logs, prompts or paths. Only a short single-line question may be published;
+# anything shaped like a credential, an absolute path or a dump goes to the operator instead.
+_UNSAFE_QUESTION = (
+    re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)\b\s*[:=]"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9]{10,}"
+               r"|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"),
+    re.compile(r"\\\\[A-Za-z0-9_.$-]+\\"),
+    re.compile(r"(?<![\w.])/(?:home|root|mnt|tmp|Users|etc|var/folders)/"),
+    re.compile(r"(?i)traceback \(most recent call last\)"),
+    re.compile(r"(?i)\bat [\w$.]+ *\([^()]{0,80}:\d+\)"),
+    re.compile(r"[A-Za-z0-9+/]{64,}={0,2}"),
+    re.compile(r"\b[0-9a-f]{64,}\b"),
+)
+
+
+def sanitize_question(value, limit=QUESTION_LIMIT) -> str | None:
+    """Return the bounded single-line form of a question, or None when it is unsafe.
+
+    Only the question text itself is publishable: progress, journal checkpoints,
+    links and dumps are never carried into the public message, and text that may
+    contain private data is refused so the caller holds it for the operator.
+    """
+    if not isinstance(value, str):
+        return None
+    if any(pattern.search(value) for pattern in _UNSAFE_QUESTION):
+        return None
+    text = " ".join(value.split())
+    if not text:
+        return None
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "\u2026"
+    return text
+
+
+def normalized_question(value) -> str:
+    return " ".join(value.split()).casefold() if isinstance(value, str) else ""
+
+
+def worker_failure_reason(value) -> str:
+    return value if isinstance(value, str) and value in WORKER_FAILURE_REASONS else "unknown"
+
+
+def pi_worker_transport_timeout() -> float:
+    """Transport deadline must exceed the Unity Pi deadline plus Unity/Git overhead."""
+    minimum = settings.pi_unity_timeout + settings.pi_unity_overhead
+    if settings.pi_worker_timeout <= minimum:
+        raise ValueError(
+            f"ORCHESTRATOR_PI_WORKER_TIMEOUT ({settings.pi_worker_timeout:.0f}s) must exceed "
+            f"ORCHESTRATOR_PI_UNITY_TIMEOUT + ORCHESTRATOR_PI_UNITY_OVERHEAD ({minimum:.0f}s)"
+        )
+    return settings.pi_worker_timeout
 
 
 class PiUsageLimit(Exception):
@@ -210,6 +272,7 @@ class PiWorkflow:
         self.jobs: dict[int, asyncio.Task] = {}
         self.rosters: dict[int, list[dict]] = {}
         self.subagents: dict[int, list[dict]] = {}
+        self.roots: dict[int, dict] = {}
         self.server_run: dict[int, str] = {}
         self.stops: dict[int, str] = {}
 
@@ -222,14 +285,21 @@ class PiWorkflow:
         saved = state.get("pi_session")
         version = route_version(state)
         published = row["phase"] == "question" or state.get("question_id") is not None
+        worker_question = (row["phase"] == "operator" and state.get("held_from") == "submitted_question")
         return dict(phase=row["phase"], route_version=version, sha=state.get("sha"),
                     approved_sha=state.get("approved_sha"), run_id=run_id,
                     questions=state.get("questions") if published else None,
                     answers=state.get("answers") if published else None,
+                    worker_questions=state.get("worker_questions") if worker_question else None,
+                    worker_question_link=state.get("worker_question_link") if worker_question else None,
+                    worker_progress=pi_worker_transport.progress.get(run_id) if row["phase"] == "submitted" else None,
                     resume_session=row["phase"] == "operator" and isinstance(saved, dict),
                     server_agents=self.rosters.get(task_id, []) if row["phase"] in RUNNABLE | {"submitted"} else [],
                     worker_agents=pi_worker_transport.active_agents.get(run_id, []) if row["phase"] == "submitted" else [],
                     subagents=self.subagent_view(task_id, state, run_id),
+                    roots=self.root_view(task_id, state, run_id,
+                                         server_active=row["phase"] in SESSION_PHASES,
+                                         worker_active=row["phase"] == "submitted"),
                     checkpoint=self.checkpoint(row["phase"], state) if version >= 2 else None,
                     controls=self.controls(task_id, row["phase"], state) if version >= 2 else None,
                     stopping=bool(state.get("stop_requested")) if version >= 2 else None)
@@ -271,6 +341,8 @@ class PiWorkflow:
             return dict(enabled=True, kind="resume", reason=None)
         if phase == "operator" and prior == "submitted":
             return dict(enabled=False, kind=None, reason="Reconcile the Unity outcome via the operator resume flow")
+        if phase == "operator" and prior == "submitted_question":
+            return dict(enabled=False, kind=None, reason="Answer the published question in YouGile or resume the Worker explicitly")
         if phase == "operator" and prior in {"plan", "plan_review", "dispatch"}:
             return dict(enabled=False, kind=None, reason="This checkpoint cannot resume the same attempt; use restart")
         if phase == "operator" and prior == "pr":
@@ -287,6 +359,9 @@ class PiWorkflow:
         if phase == "operator" and prior == "submitted":
             return dict(enabled=False, kind=None,
                         reason="Use /pi/resume with retry_worker after reconciling the Unity outcome")
+        if phase == "operator" and prior == "submitted_question":
+            return dict(enabled=False, kind=None,
+                        reason="Answer the question first; restart from scratch is unavailable for a Unity question")
         return dict(enabled=False, kind=None, reason="Restart is not available for this phase")
 
     def _save(self, conn, task_id, phase, state, reason=None, pr_url=None):
@@ -301,11 +376,11 @@ class PiWorkflow:
     def queue_notification(self, task_id, event, *, reason=None, link=None):
         dispatcher.queue_pi_notification(task_id, event, reason=reason, link=link)
 
-    def hold_operator(self, task_id, state, reason, *, notify=True):
+    def hold_operator(self, task_id, state, reason, *, notify=True, link=None):
         """Persist a Pi operator checkpoint, then notify (v2 only) after the commit."""
         self.save(task_id, "operator", state, reason=reason)
         if notify and route_version(state) >= 2:
-            self.queue_notification(task_id, "operator", reason=reason)
+            self.queue_notification(task_id, "operator", reason=reason, link=link)
 
     def record_subagents(self, state, source, run_id, agents):
         if not run_id or not isinstance(agents, list) or not agents:
@@ -339,6 +414,50 @@ class PiWorkflow:
             self.record_subagents(state, "server", run_id, agents)
             if state.get("pi_subagents", {}) != before:
                 conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(state), task_id))
+
+    def record_root(self, state, source, run_id, root):
+        if not run_id or not isinstance(root, dict) or root.get("status") == "running":
+            return
+        state.setdefault("pi_roots", {})
+        state["pi_roots"][f"{source}:{run_id}"] = {**root, "source": source, "run_id": run_id}
+
+    def record_server_root(self, task_id, state, run_id):
+        self.record_root(state, "server", run_id, self.roots.get(task_id))
+
+    def record_worker_root(self, state, run_id):
+        self.record_root(state, "worker", run_id, pi_worker_transport.roots.get(run_id))
+
+    def flush_server_root(self, task_id):
+        run_id = self.server_run.get(task_id)
+        root = self.roots.get(task_id)
+        if not run_id or not isinstance(root, dict):
+            return
+        with transaction() as conn:
+            row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                return
+            state = json.loads(row["state"])
+            before = dict(state.get("pi_roots", {}))
+            self.record_root(state, "server", run_id, root)
+            if state.get("pi_roots", {}) != before:
+                conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(state), task_id))
+
+    def root_view(self, task_id, state, run_id, *, server_active=False, worker_active=False):
+        rows = [dict(value) for value in state.get("pi_roots", {}).values()]
+        server_run = self.server_run.get(task_id)
+        if server_active and server_run:
+            live = self.roots.get(task_id)
+            if isinstance(live, dict):
+                rows = [row for row in rows
+                        if not (row.get("source") == "server" and row.get("run_id") == server_run)]
+                rows.append({**live, "source": "server", "run_id": server_run})
+        if worker_active and run_id:
+            live = pi_worker_transport.roots.get(run_id)
+            if isinstance(live, dict):
+                rows = [row for row in rows
+                        if not (row.get("source") == "worker" and row.get("run_id") == run_id)]
+                rows.append({**live, "source": "worker", "run_id": run_id})
+        return rows
 
     def subagent_view(self, task_id, state, run_id):
         rows = [dict(value) for value in state.get("pi_subagents", {}).values()]
@@ -488,11 +607,18 @@ class PiWorkflow:
 
     def recover(self):
         with transaction() as conn:
-            for row in conn.execute("SELECT * FROM pi_tasks WHERE phase IN ('submitted','publishing_question')").fetchall():
+            for row in conn.execute("SELECT * FROM pi_tasks WHERE phase='submitted'").fetchall():
                 state = json.loads(row["state"])
                 state["held_from"] = row["phase"]
                 self._save(conn, row["task_id"], "operator", state,
-                           reason="Interrupted side effect; reconcile the Unity journal/remote or the YouGile message")
+                           reason="Interrupted side effect; reconcile the Unity journal/remote")
+            for row in conn.execute("SELECT * FROM pi_tasks WHERE phase='publishing_question'").fetchall():
+                state = json.loads(row["state"])
+                if route_version(state) >= 2 and not state.get("publish_started"):
+                    continue  # Publication never started; schedule will publish the durable questions.
+                state["held_from"] = row["phase"]
+                self._save(conn, row["task_id"], "operator", state,
+                           reason="Interrupted side effect; reconcile the YouGile message")
 
     def schedule(self):
         if not settings.pi_enabled:
@@ -540,6 +666,7 @@ class PiWorkflow:
         self.jobs.clear()
         self.rosters.clear()
         self.subagents.clear()
+        self.roots.clear()
         self.server_run.clear()
         self.stops.clear()
 
@@ -553,7 +680,10 @@ class PiWorkflow:
             result = await run_pi(checkout, prompt, config=cfg, on_unity_request=unity, session_id=session_id,
                                   persist_session=persist_session,
                                   on_active_agents=lambda agents: self.rosters.update({task_id: [asdict(a) for a in agents]}),
-                                  on_subagents=lambda agents: self.subagents.update({task_id: [asdict(a) for a in agents]}))
+                                  on_subagents=lambda agents: self.subagents.update({task_id: [asdict(a) for a in agents]}),
+                                  on_root_snapshot=lambda snapshot: self.roots.update({task_id: asdict(snapshot)}))
+            if result.root is not None:
+                self.roots[task_id] = asdict(result.root)
             if result.error and _USAGE_LIMIT.search(result.error):
                 raise PiUsageLimit(result.session_id or "")
             if result.disposition != "started" or result.error or result.stop_reason != "stop" or result.active_agents:
@@ -598,7 +728,9 @@ class PiWorkflow:
                     self._save(conn, task_id, "operator", state, reason=f"Pi stopped at {row['phase']}; operator reconciliation required")
         finally:
             self.flush_server_subagents(task_id)
+            self.flush_server_root(task_id)
             self.subagents.pop(task_id, None)
+            self.roots.pop(task_id, None)
             self.server_run.pop(task_id, None)
             self.rosters.pop(task_id, None)
             self.stops.pop(task_id, None)
@@ -614,6 +746,16 @@ class PiWorkflow:
             else:
                 pr_url = await asyncio.to_thread(draft_pr, state, branch, task["title"])
                 self.save(task_id, "done", state, pr_url=pr_url)
+            return
+        if phase == "resolve_question":
+            await self.resolve_question_v2(task, state)
+            return
+        if phase == "publishing_question":
+            if version >= 2:
+                await self.publish_question_v2(task, state)
+            else:
+                state["held_from"] = "publishing_question"
+                self.hold_operator(task_id, state, "Interrupted side effect; reconcile the YouGile message")
             return
 
         saved = state.get("pi_session")
@@ -693,9 +835,11 @@ class PiWorkflow:
                     value = await self.model(task_id, path, prompt, session_id=session_id, persist_session=persist)
                 except PiUsageLimit as exc:
                     self.record_server_subagents(task_id, state, run_id)
+                    self.record_server_root(task_id, state, run_id)
                     hold_limit(exc)
                     return None
                 self.record_server_subagents(task_id, state, run_id)
+                self.record_server_root(task_id, state, run_id)
                 state.pop("pi_session", None)
                 return value
 
@@ -776,7 +920,27 @@ class PiWorkflow:
         return True
 
     @staticmethod
-    def worker_plan(state):
+    def accepted_answers(value):
+        if not isinstance(value, list):
+            return []
+        accepted = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            questions = item.get("questions")
+            answer = item.get("answer")
+            if not isinstance(questions, list) or not questions or not all(
+                isinstance(question, str) and question.strip() for question in questions
+            ):
+                continue
+            if not isinstance(answer, str) or not answer.strip():
+                continue
+            question = questions[0].strip() if len(questions) == 1 else "; ".join(q.strip() for q in questions)
+            accepted.append({"question": question, "answer": answer.strip()})
+        return accepted
+
+    @classmethod
+    def worker_plan(cls, state):
         parts = []
         if state.get("sdd"):
             parts.append("# SDD\n" + state["sdd"])
@@ -786,7 +950,187 @@ class PiWorkflow:
             parts.append("# Acceptance criteria\n" + "\n".join(f"- {item}" for item in state["criteria"]))
         if state.get("checks"):
             parts.append("# Verification\n" + "\n".join(f"- {item}" for item in state["checks"]))
+        accepted = cls.accepted_answers(state.get("answers"))
+        if accepted:
+            parts.append("# Accepted answers\n" + "\n\n".join(
+                f"Q: {item['question']}\nA: {item['answer']}" for item in accepted
+            ))
         return "\n\n".join(parts)
+
+    @classmethod
+    def bundle_digest(cls, state):
+        return hashlib.sha256(cls.worker_plan(state).encode()).hexdigest()
+
+    @classmethod
+    def contract_digest(cls, state):
+        """Digest of the approved structured contract without accepted answers.
+
+        This is the drift anchor for a Unity question resume: the SDD, plan,
+        criteria and checks are the operator-approved contract and may not
+        change while a question is open. Accepted answers are deliberately
+        excluded so the only allowed delta is the confirmed clarification.
+        """
+        return hashlib.sha256(cls.worker_plan({**state, "answers": []}).encode()).hexdigest()
+
+    @staticmethod
+    def answers_digest(answers):
+        return hashlib.sha256(dumps(answers).encode()).hexdigest()
+
+    @staticmethod
+    def answer_data(value):
+        """Bounded single-line form of an accepted answer, carried as data only."""
+        if not isinstance(value, str):
+            return None
+        text = " ".join(value.split())
+        return text if 0 < len(text) <= ANSWER_LIMIT else None
+
+    @classmethod
+    def safe_answer(cls, value):
+        """Bounded, private-data-free form of a Unity clarification, or None.
+
+        The clarification is carried into the approved bundle, so it may not
+        exceed the answer limit and may not look like a credential, a private
+        path or a dump. The text itself is never logged.
+        """
+        data = cls.answer_data(value)
+        if data is None:
+            return None
+        return sanitize_question(data, limit=ANSWER_LIMIT)
+
+    @staticmethod
+    def single_question_answers(value):
+        """Accepted answers whose original record asked exactly one question.
+
+        A multi-question record is shown in the bundle as one glued Q&A string,
+        so that glued text must never be used as an exact-match key for a new
+        question; matching always starts from the original single record.
+        """
+        if not isinstance(value, list):
+            return
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            questions = item.get("questions")
+            answer = item.get("answer")
+            if (isinstance(questions, list) and len(questions) == 1
+                    and isinstance(questions[0], str) and questions[0].strip()
+                    and isinstance(answer, str) and answer.strip()):
+                yield questions[0], answer
+
+    @classmethod
+    def correlated_answer(cls, state, questions):
+        """Return the one accepted answer that verifiably matches this question.
+
+        Only an exact normalized match against the original single-question
+        record of an accepted answer counts; glued multi-question text, several
+        distinct matches, a multi-part question or an unusable answer stay
+        unresolved and must be published for the operator instead of guessed.
+        """
+        if not isinstance(questions, list) or len(questions) != 1:
+            return None
+        asked = normalized_question(questions[0])
+        if not asked:
+            return None
+        matches = {answer for question, answer in cls.single_question_answers(state.get("answers"))
+                   if normalized_question(question) == asked}
+        if len(matches) != 1:
+            return None
+        return cls.safe_answer(matches.pop())
+
+    def bind_question_checkpoint(self, state):
+        """Persist the approved bundle revision this Unity question belongs to.
+
+        The checkpoint is bound to the exact approved bundle revision and the
+        non-answer contract plus the accepted answers it was dispatched with.
+        A resume may advance this binding only by the confirmed clarification
+        (see ``prepare_question_resume``); any other delta is drift.
+        """
+        state["question_bundle_revision"] = state.get("bundle_revision")
+        state["question_approved_bundle"] = state.get("approved_bundle")
+        state["question_contract_digest"] = self.contract_digest(state)
+        state["question_answers_digest"] = self.answers_digest(state.get("answers", []))
+
+    def prepare_question_resume(self, state):
+        """Validate the resume delta against the bound question checkpoint.
+
+        Returns ``None`` and advances the approved bundle revision only when the
+        contract is unchanged and exactly one confirmed clarification was added
+        to the accepted answers. Any other delta returns a drift reason and the
+        caller must hold for operator reconciliation rather than dispatch.
+        """
+        required = ("question_bundle_revision", "question_approved_bundle",
+                    "question_contract_digest", "question_answers_digest")
+        missing = [key for key in required if key not in state]
+        if missing:
+            return "missing Unity question bundle checkpoint"
+        if self.contract_digest(state) != state["question_contract_digest"]:
+            return "approved plan or contract changed while the question was open"
+        answers = state.get("answers", [])
+        if not isinstance(answers, list) or not answers:
+            return "no confirmed clarification for the Unity question"
+        if self.answers_digest(answers[:-1]) != state["question_answers_digest"]:
+            return "accepted answers changed outside the confirmed clarification"
+        if not self.matches_recorded_question(state, answers[-1]):
+            return "the confirmed clarification does not match the recorded Unity question"
+        if state.get("approved_bundle") != state["question_approved_bundle"]:
+            return "approved bundle changed while the question was open"
+        if state.get("bundle_revision") != state["question_bundle_revision"]:
+            return "approved bundle revision changed while the question was open"
+        state["approved_bundle"] = self.bundle_digest(state)
+        state["bundle_revision"] = state.get("bundle_revision", 0) + 1
+        return None
+
+    @staticmethod
+    def matches_recorded_question(state, clarification):
+        """Check that the confirmed clarification answers the recorded question.
+
+        The accepted pair is stored with the published form of the question, so
+        it is compared with the published form of ``worker_questions`` recorded
+        when Unity asked. A missing or different record fails closed.
+        """
+        asked = state.get("worker_questions")
+        answered = clarification.get("questions") if isinstance(clarification, dict) else None
+        if not isinstance(asked, list) or not asked or not isinstance(answered, list):
+            return False
+        if len(asked) != len(answered):
+            return False
+        return ([normalized_question(question) for question in answered]
+                == [normalized_question(sanitize_question(question)) for question in asked])
+
+    def reserve_worker(self, task_id, message):
+        """Atomically persist the durable Worker reservation before dispatch.
+
+        A fresh dispatch claims the current ``run_id`` with a brand new
+        ``request_id``. A resume must still reference the exact prior durable
+        request; otherwise the reservation is not advanced and dispatch fails
+        closed. This survives a backend restart because the checkpoint lives in
+        ``pi_tasks``, not in the in-memory transport slot.
+        """
+        run_id = message["run_id"]
+        request_id = message["request_id"]
+        prior_run = message.get("prior_run")
+        prior_request_id = message.get("prior_request_id")
+        with transaction() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["phase"] != "submitted":
+                raise PiWorkerUncertain(f"Run {run_id} is not in a dispatchable state")
+            state = json.loads(row["state"])
+            if prior_run is None:
+                if state.get("run_id") != run_id:
+                    raise PiWorkerUncertain(f"Run {run_id} does not match the task reservation")
+                if state.get("request_id") or state.get("durable_reserve"):
+                    raise PiWorkerUncertain(f"Run {run_id} already has a durable reservation; reconcile before dispatching")
+            else:
+                if state.get("run_id") != prior_run or state.get("request_id") != prior_request_id:
+                    raise PiWorkerUncertain(f"Pi resume checkpoint for run {prior_run} is not the current durable request")
+            for other in conn.execute("SELECT task_id, state FROM pi_tasks WHERE task_id != ?", (task_id,)).fetchall():
+                other_state = json.loads(other["state"])
+                if other_state.get("durable_reserve"):
+                    raise PiWorkerUncertain(
+                        f"Run {other_state['durable_reserve']} still holds the Pi Worker reservation; reconcile it first")
+            state["request_id"] = request_id
+            state["durable_reserve"] = run_id
+            self._save(conn, task_id, "submitted", state)
 
     async def plan_v2(self, task, state, context, call, resuming, stop=None):
         task_id = task["id"]
@@ -811,35 +1155,164 @@ class PiWorkflow:
             checks=[nonempty(item, 2000) for item in result["checks"]],
             approved_plan=hashlib.sha256(result["plan"].encode()).hexdigest(),
         )
+        state["approved_bundle"] = self.bundle_digest(state)
+        state["bundle_revision"] = state.get("bundle_revision", 0) + 1
         self.save(task_id, "dispatch", state)
 
     async def dispatch_v2(self, task, state):
         task_id = task["id"]
         if hashlib.sha256(state["plan"].encode()).hexdigest() != state.get("approved_plan"):
             raise ValueError("Pi v2 plan is not approved")
-        state["run_id"] = uuid4().hex
+        if self.bundle_digest(state) != state.get("approved_bundle"):
+            raise ValueError("Pi v2 approved bundle does not match the accepted answers")
+        # A post-question resume is a reconciled pre-push retry: the persisted
+        # journal and approved bundle stay bound to the task, but the old wire
+        # correlation is dropped and the next assignment gets a fresh run_id.
+        state.pop("worker_resume", None)
+        state.pop("request_id", None)
+        state.pop("durable_reserve", None)
+        run_id = uuid4().hex
+        state["run_id"] = run_id
+        transport_timeout = pi_worker_transport_timeout()
         self.save(task_id, "submitted", state)  # commit before the socket can send anything
+
+        async def durable(message, ids):
+            state["request_id"] = ids["request_id"]
+            if message.get("status") == "question":
+                questions = [nonempty(question, 2000) for question in message["questions"]]
+                state["worker_questions"] = questions
+                link = message.get("link")
+                if isinstance(link, str) and link.strip():
+                    state["worker_question_link"] = link.strip()
+                else:
+                    state.pop("worker_question_link", None)
+                state["held_from"] = "submitted_question"
+                self.bind_question_checkpoint(state)
+                self.record_worker_subagents(state, ids["run_id"])
+                self.record_worker_root(state, ids["run_id"])
+                state.pop("durable_reserve", None)
+                state["publish_started"] = False
+                self.save(task_id, "publishing_question", state, reason="Unity Pi asked a blocking question")
+                return
+            if message.get("status") == "completed":
+                state.pop("durable_reserve", None)
+                state.update(sha=message["sha"], worker_result=message, approved_sha=message["sha"])
+                self.record_worker_subagents(state, ids["run_id"])
+                self.record_worker_root(state, ids["run_id"])
+                self.save(task_id, "pr", state)
+                return
+            state["held_from"] = "submitted"
+            self.record_worker_subagents(state, ids["run_id"])
+            self.record_worker_root(state, ids["run_id"])
+            if message.get("status") == "uncertain":
+                self.hold_operator(task_id, state,
+                                   "Unity assignment outcome uncertain; verify Worker journal and remote")
+                return
+            reason = worker_failure_reason(message.get("reason"))
+            state["worker_failure_reason"] = reason
+            state.pop("durable_reserve", None)
+            self.hold_operator(task_id, state, f"Unity failed ({reason}); reconcile before retrying", notify=False)
+
+        async def reserve(message):
+            self.reserve_worker(task_id, message)
+            state["request_id"] = message["request_id"]
+            state["durable_reserve"] = message["run_id"]
+
         try:
             outcome = await pi_worker_transport.run(
-                run_id=state["run_id"], task_id=task_id, branch_name=task["branch_name"],
+                run_id=run_id, task_id=task_id, branch_name=task["branch_name"],
                 approved_plan=self.worker_plan(state), review_notes="", guard=state["guard"],
-                timeout=settings.pi_worker_timeout)
+                timeout=transport_timeout,
+                durable=durable, reserve=reserve)
         except PiWorkerUnavailable:
             self.save(task_id, "dispatch", state)
             return
         except Exception:
             state["held_from"] = "submitted"
-            self.record_worker_subagents(state, state["run_id"])
+            self.record_worker_subagents(state, run_id)
+            self.record_worker_root(state, run_id)
             self.hold_operator(task_id, state, "Unity assignment outcome uncertain; verify Worker journal and remote")
             return
-        if outcome["status"] != "completed":
-            state["held_from"] = "submitted"
-            self.record_worker_subagents(state, state["run_id"])
-            self.hold_operator(task_id, state, "Unity failed; reconcile before retrying", notify=False)
+
+        if outcome["status"] == "question":
+            questions = [nonempty(question, 2000) for question in outcome["questions"]]
+            if state.get("worker_question_iterations", 0) >= 1:
+                self.hold_operator(
+                    task_id, state,
+                    "Second blocking question from Unity; operator reconciliation required before another iteration")
+                return
+            answer = self.correlated_answer(state, questions)
+            if answer is not None:
+                resumed = {**state, "answers": [*state.get("answers", []),
+                                                 dict(questions=questions, answer=answer)]}
+                drift = self.prepare_question_resume(resumed)
+                if drift is not None:
+                    state["held_from"] = "submitted_question"
+                    self.hold_operator(task_id, state, f"Pi question resume drift: {drift}")
+                    return
+                resumed["worker_question_iterations"] = state.get("worker_question_iterations", 0) + 1
+                resumed["worker_resume"] = True
+                resumed.pop("held_from", None)
+                resumed.pop("worker_questions", None)
+                resumed.pop("worker_question_link", None)
+                resumed.pop("publish_started", None)
+                self.save(task_id, "dispatch", resumed)
+                return
+            await self.ask(task, state, "resolve_question", questions)
             return
-        self.record_worker_subagents(state, state["run_id"])
-        state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=outcome["sha"])
-        self.save(task_id, "pr", state)
+        # completed, failed and uncertain outcomes were durably persisted before the ACK.
+
+    async def resolve_question_v2(self, task, state):
+        task_id = task["id"]
+        if not self.accepted_answers(state.get("answers")):
+            raise ValueError("No accepted answer for the Unity Pi question")
+        guard = state["guard"]
+        branch = task["branch_name"]
+        url = state["url"]
+        if guard["branch_exists"]:
+            if await asyncio.to_thread(remote_head, url, branch) != guard["base"]:
+                raise ValueError("Remote branch changed while the Pi question was open")
+        elif await asyncio.to_thread(remote_head, url, branch) is not None:
+            raise ValueError("Task branch appeared while the Pi question was open")
+        drift = self.prepare_question_resume(state)
+        if drift is not None:
+            state["held_from"] = "submitted_question"
+            self.hold_operator(task_id, state, f"Pi question resume drift: {drift}")
+            return
+        if state.get("worker_question_iterations", 0) >= 1:
+            state["held_from"] = "submitted_question"
+            self.hold_operator(task_id, state,
+                               "Second blocking question or too many automatic Pi question iterations; "
+                               "operator reconciliation required")
+            return
+        state["worker_question_iterations"] = state.get("worker_question_iterations", 0) + 1
+        state["worker_resume"] = True
+        state.pop("held_from", None)
+        state.pop("worker_questions", None)
+        state.pop("worker_question_link", None)
+        state.pop("publish_started", None)
+        self.save(task_id, "dispatch", state)
+
+    async def publish_question_v2(self, task, state):
+        """Resume a durable Unity question that never reached YouGile publication.
+
+        ``durable()`` stores the raw questions and marks ``publish_started``
+        before the ACK. A not-started publication is safe to continue here; an
+        in-flight one must never be re-published blindly and is held for the
+        operator to confirm the YouGile message ID.
+        """
+        if state.get("publish_started"):
+            state["held_from"] = "publishing_question"
+            self.hold_operator(task["id"], state,
+                               "Interrupted question publication; confirm the YouGile message ID")
+            return
+        questions = state.get("worker_questions")
+        if not isinstance(questions, list) or not questions:
+            state["held_from"] = "submitted_question"
+            self.hold_operator(task["id"], state,
+                               "Pi question checkpoint is missing; operator reconciliation required")
+            return
+        await self.ask(task, state, "resolve_question", questions)
 
     async def pr_v2(self, task, state):
         task_id, branch, url = task["id"], task["branch_name"], state["url"]
@@ -883,11 +1356,13 @@ class PiWorkflow:
         async def unity():
             nonlocal outcome, unavailable
             state["run_id"] = uuid4().hex
+            transport_timeout = pi_worker_transport_timeout()
             self.save(task_id, "submitted", state)  # commit before the socket can send anything
             try:
                 outcome = await pi_worker_transport.run(run_id=state["run_id"], task_id=task_id,
                     branch_name=task["branch_name"], approved_plan=state["plan"],
-                    review_notes=state.get("review_notes", ""), guard=state["guard"], timeout=settings.pi_worker_timeout)
+                    review_notes=state.get("review_notes", ""), guard=state["guard"],
+                    timeout=transport_timeout)
             except PiWorkerUnavailable:
                 unavailable = True
                 self.save(task_id, "dispatch", state)
@@ -895,14 +1370,20 @@ class PiWorkflow:
             except Exception:
                 state["held_from"] = "submitted"
                 self.record_worker_subagents(state, state["run_id"])
+                self.record_worker_root(state, state["run_id"])
                 self.hold_operator(task_id, state, "Unity assignment outcome uncertain; verify Worker journal and remote")
                 return "Assignment outcome uncertain. Stop; do not retry."
             if outcome["status"] != "completed" or (state.get("review_notes") and outcome["sha"] == state.get("sha")):
                 state["held_from"] = "submitted"
                 self.record_worker_subagents(state, state["run_id"])
-                self.hold_operator(task_id, state, "Unity failed or produced no revised commit; reconcile before retrying")
+                self.record_worker_root(state, state["run_id"])
+                reason = worker_failure_reason(outcome.get("reason"))
+                state["worker_failure_reason"] = reason
+                self.hold_operator(task_id, state,
+                                   f"Unity failed ({reason}) or produced no revised commit; reconcile before retrying")
                 return "Worker failed. Stop; do not retry."
             self.record_worker_subagents(state, state["run_id"])
+            self.record_worker_root(state, state["run_id"])
             state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=None)
             self.save(task_id, "review", state)
             return f"Worker successfully pushed {outcome['sha']}. Stop; the host will start independent SHA review."
@@ -919,9 +1400,21 @@ class PiWorkflow:
         if len(state.get("answers", [])) >= 10:
             raise ValueError("Pi question limit exceeded")
         if stop is not None and stop(resume):
-            return
+            return False
+        sanitized = [sanitize_question(question) for question in questions]
+        if None in sanitized:
+            # Never publish what may be a secret, an absolute path or a dump, and do not
+            # advance progress or the question checkpoint for it.
+            state["held_from"] = state.get("held_from") or (
+                "submitted_question" if resume == "resolve_question" else resume)
+            self.hold_operator(task["id"], state,
+                               "Pi question needs operator review: it may contain private data")
+            return False
+        questions = sanitized
         issue = (task["external_issue_id"] or "").strip()
-        state.update(issue=issue, questions=questions, question_id=None, resume=resume)
+        state.pop("held_from", None)
+        state.update(issue=issue, questions=questions, question_id=None, resume=resume,
+                     publish_started=True)
         self.save(task["id"], "publishing_question", state)
         if not issue:
             raise ValueError("Pi questions require a linked YouGile issue")
@@ -929,6 +1422,7 @@ class PiWorkflow:
         self.save(task["id"], "question", state)
         if route_version(state) >= 2:
             self.queue_notification(task["id"], "question", link=task["external_issue_url"] or None)
+        return True
 
     def waiting(self, issue=None):
         with connect() as conn:
@@ -941,6 +1435,24 @@ class PiWorkflow:
     def accept_answer(self, task_id, answer, *, issue=None, reply_to=None):
         if not answer.strip() or answer.startswith(BOT_PREFIXES):
             return False
+        with connect() as conn:
+            row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=? AND phase='question'", (task_id,)).fetchone()
+        if not row:
+            return False
+        state = json.loads(row["state"])
+        if issue is not None and (issue, reply_to) != (state["issue"], state["question_id"]):
+            return False
+        if state.get("resume") == "resolve_question":
+            clarification = self.safe_answer(answer)
+            if clarification is None:
+                # Never store or log a clarification that may carry private data or
+                # exceeds the bundle budget; the operator decides what to do instead.
+                state["held_from"] = "submitted_question"
+                self.hold_operator(task_id, state,
+                                   "Pi Unity answer needs operator review: it may contain private data "
+                                   "or exceed the accepted answer size")
+                return False
+            answer = clarification
         with transaction() as conn:
             row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=? AND phase='question'", (task_id,)).fetchone()
             if not row:
@@ -975,8 +1487,7 @@ class PiWorkflow:
         if prior == "submitted":
             if run_id != state["run_id"] or question_id is not None or replan:
                 raise ValueError("Supply the matching journal run_id")
-            pending = pi_worker_transport.pending
-            if pending and pending.ids["run_id"] == run_id:
+            if pi_worker_transport.active(run_id):
                 raise ValueError("Worker operation has not settled")
             branch = row["branch_name"]
             if retry_worker and confirmed_sha is None:
@@ -988,11 +1499,20 @@ class PiWorkflow:
                     if await asyncio.to_thread(remote_head, state["url"], branch) is not None:
                         raise ValueError("Cannot retry: task branch exists on the remote")
                     await asyncio.to_thread(require_head, state["url"], "main", guard["base"])
+                pi_worker_transport.release(run_id)
+                state.pop("durable_reserve", None)
+                state.pop("request_id", None)
+                state.pop("publish_started", None)
                 phase = "dispatch"
             elif (not retry_worker and confirmed_sha and SHA.fullmatch(confirmed_sha)
                   and not (state.get("review_notes") and confirmed_sha == state["guard"]["base"])):
                 await asyncio.to_thread(require_head, state["url"], branch, confirmed_sha)
                 self.record_worker_subagents(state, state["run_id"])
+                self.record_worker_root(state, state["run_id"])
+                pi_worker_transport.release(run_id)
+                state.pop("durable_reserve", None)
+                state.pop("request_id", None)
+                state.pop("publish_started", None)
                 if version >= 2:
                     state.update(sha=confirmed_sha, approved_sha=confirmed_sha, worker_result={"operator_confirmed": True})
                     phase = "pr"
@@ -1001,6 +1521,33 @@ class PiWorkflow:
                     phase = "review"
             else:
                 raise ValueError("Confirm the successful SHA or explicitly request a reconciled retry")
+        elif prior == "submitted_question":
+            if (run_id != state["run_id"] or not retry_worker or confirmed_sha is not None
+                    or question_id is not None or replan):
+                raise ValueError("Supply the matching journal run_id and retry_worker after reconciling the Worker")
+            if not self.accepted_answers(state.get("answers")):
+                raise ValueError("Answer the published question before retrying the Worker")
+            if state.get("worker_question_iterations", 0) >= 1:
+                raise ValueError("Second blocking question requires operator reconciliation before another attempt")
+            if pi_worker_transport.active(run_id):
+                raise ValueError("Worker operation has not settled")
+            drift = self.prepare_question_resume(state)
+            if drift is not None:
+                raise ValueError(f"Pi question resume drift: {drift}")
+            branch = row["branch_name"]
+            guard = state["guard"]
+            if guard["branch_exists"]:
+                await asyncio.to_thread(require_head, state["url"], branch, guard["base"])
+            else:
+                if await asyncio.to_thread(remote_head, state["url"], branch) is not None:
+                    raise ValueError("Cannot retry: task branch exists on the remote")
+                await asyncio.to_thread(require_head, state["url"], "main", guard["base"])
+            pi_worker_transport.release(run_id)
+            state.pop("durable_reserve", None)
+            state.pop("request_id", None)
+            state.pop("publish_started", None)
+            state["worker_resume"] = True
+            phase = "dispatch"
         elif prior == "publishing_question":
             if not state["issue"] or not question_id or question_id <= 0 or run_id or confirmed_sha or retry_worker or replan:
                 raise ValueError("Supply the confirmed YouGile message ID for this issue")

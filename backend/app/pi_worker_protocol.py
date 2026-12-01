@@ -8,8 +8,22 @@ SUBPROTOCOL = "pi-unity.v1"
 ASSIGN = "PI_UNITY_ASSIGN"
 RESULT = "PI_UNITY_RESULT"
 ROSTER = "PI_UNITY_ROSTER"
+QUESTION = "PI_UNITY_QUESTION"
+PROGRESS = "PI_UNITY_PROGRESS"
+ACK = "PI_UNITY_ACK"
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|feat/task-\d+)")
+
+# Additive v2 worker capabilities. The Worker advertises the ones it implements
+# via ``X-Pi-Worker-Capabilities``; the server only sends/accepts the matching
+# message types and never enables them for legacy v1 Workers.
+CAPABILITIES = frozenset({"question", "progress"})
+PROGRESS_PHASES = frozenset({"prepare", "pi", "unity", "commit", "push", "question"})
+MAX_QUESTIONS = 20
+MAX_QUESTION_LEN = 2000
+MAX_PROGRESS_MESSAGE_LEN = 2000
+MAX_LINK_LEN = 500
+SAFE_LINK = re.compile(r"https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/tree/[A-Za-z0-9._/-]+")
 
 
 GITHUB_REPO = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+")
@@ -30,6 +44,44 @@ def valid_guard(guard):
             and type(guard.get("branch_exists")) is bool)
 
 
+def parse_capabilities(value):
+    """Parse the Worker capability header into a frozenset of known tokens.
+
+    Absent header means a legacy v1 Worker (no capabilities). Unknown tokens are
+    ignored for forward compatibility, but malformed tokens fail closed.
+    """
+    if value is None:
+        return frozenset()
+    if not isinstance(value, str) or not value.strip():
+        return None
+    parts = [part.strip() for part in value.split(",")]
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", part) for part in parts):
+        return None
+    return frozenset(parts) & CAPABILITIES
+
+
+def valid_accept(value):
+    return (isinstance(value, list) and 1 <= len(value) <= len(CAPABILITIES)
+            and all(isinstance(item, str) and item in CAPABILITIES for item in value)
+            and len(set(value)) == len(value))
+
+
+def valid_questions(value):
+    return (isinstance(value, list) and 1 <= len(value) <= MAX_QUESTIONS
+            and all(isinstance(question, str) and question.strip() and len(question) <= MAX_QUESTION_LEN
+                    for question in value))
+
+
+def valid_progress(phase, message):
+    return (isinstance(phase, str) and phase in PROGRESS_PHASES
+            and (message is None or (isinstance(message, str) and 0 < len(message) <= MAX_PROGRESS_MESSAGE_LEN)))
+
+
+def valid_safe_link(value):
+    return (isinstance(value, str) and 0 < len(value) <= MAX_LINK_LEN
+            and SAFE_LINK.fullmatch(value) is not None)
+
+
 def valid_id(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{32}", value)) and UUID(value).int != 0
 
@@ -48,4 +100,8 @@ def valid_assignment(message):
         and isinstance(message.get("approved_plan"), str) and bool(message["approved_plan"].strip())
         and isinstance(message.get("review_notes"), str)
         and ("guard" not in message or valid_guard(message["guard"]))
+        and ("accept" not in message or valid_accept(message["accept"]))
+        and ("prior_run" not in message or valid_id(message["prior_run"]))
+        and ("prior_request_id" not in message or valid_id(message["prior_request_id"]))
+        and (("prior_run" in message) == ("prior_request_id" in message))
     )

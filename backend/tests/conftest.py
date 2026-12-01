@@ -3,6 +3,34 @@ from fastapi.testclient import TestClient
 
 from app.config import settings
 from app.main import app
+from app.pi_worker_transport import pi_worker_transport
+
+
+def reset_pi_worker_transport():
+    """Give every test a fresh transport boundary.
+
+    The transport is a module singleton shared by app.main and app.pi_route, so a
+    run left reserved after an intentional PiWorkerUncertain would keep the slot
+    and the run ID for the next TestClient (new tmp DB, same process). Resetting
+    in place keeps the object identity the production imports rely on; the
+    production reservation rules themselves are untouched.
+    """
+    pi_worker_transport.socket = None
+    pi_worker_transport.guarded = False
+    pi_worker_transport.capabilities = frozenset()
+    pi_worker_transport.pending = None
+    pi_worker_transport.active_agents.clear()
+    pi_worker_transport.subagents.clear()
+    pi_worker_transport.roots.clear()
+    pi_worker_transport.progress.clear()
+    pi_worker_transport.dispatched.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_pi_worker_transport():
+    reset_pi_worker_transport()
+    yield
+    reset_pi_worker_transport()
 
 
 @pytest.fixture(autouse=True)

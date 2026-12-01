@@ -14,8 +14,8 @@ from app import pi_route
 from app.config import settings
 from app.database import connect
 from app.main import dispatcher
-from app.pi_worker_protocol import RESULT, ROSTER, SUBPROTOCOL, correlation
-from app.pi_worker_transport import pi_worker_transport
+from app.pi_worker_protocol import QUESTION, RESULT, ROSTER, SUBPROTOCOL, correlation
+from app.pi_worker_transport import PiWorkerUncertain, pi_worker_transport
 
 REPO = "https://github.com/Owner/Unity.git"
 MAIN, FIRST, SECOND = (letter * 40 for letter in "abc")
@@ -27,6 +27,8 @@ def harness(client, monkeypatch):
     monkeypatch.setattr(settings, "pi_command", [sys.executable, str(Path(__file__).with_name("fake_pi_route.py").resolve())])
     monkeypatch.setattr(settings, "pi_model", "fake/model")
     monkeypatch.setattr(settings, "pi_timeout", 8)
+    monkeypatch.setattr(settings, "pi_unity_timeout", 1)
+    monkeypatch.setattr(settings, "pi_unity_overhead", 1)
     monkeypatch.setattr(settings, "pi_worker_timeout", 4)
     monkeypatch.setattr(dispatcher, "start", AsyncMock())
     monkeypatch.setattr(pi_route, "publish_questions", AsyncMock(return_value=11))
@@ -92,6 +94,13 @@ def socket(client):
 def report(worker, assignment, sha):
     worker.send_json({**correlation(assignment), "type": RESULT, "status": "completed", "sha": sha,
                       "summary": "implemented", "unity": "compiled"})
+
+
+def next_assignment(worker):
+    while True:
+        message = worker.receive_json()
+        if message.get("type") == "PI_UNITY_ASSIGN":
+            return message
 
 
 def install_telegram(monkeypatch, tmp_path, ok=True):
@@ -214,12 +223,13 @@ def test_disconnect_holds_and_present_remote_head_does_not_retry(client, harness
     assert held["pi"]["run_id"] == assignment["run_id"]
     assert held["pr_url"] is None and not harness.posts
     assert not held["pi"]["worker_agents"] and not held["pi"]["server_agents"]
-    assert pi_worker_transport.pending is None
+    assert pi_worker_transport.pending is not None
     wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
     resume = f"/api/tasks/{task['id']}/pi/resume"
     assert client.post(resume, json={}).status_code == 409
     assert client.post(resume, json={"run_id": assignment["run_id"], "confirmed_sha": SECOND}).status_code == 409
     assert client.post(resume, json={"run_id": assignment["run_id"], "confirmed_sha": FIRST}).status_code == 202
+    assert pi_worker_transport.pending is None
     phase(client, task, "done")
     assert len(harness.posts) == 1
 
@@ -378,6 +388,50 @@ def test_pi_subagent_projection_persists_and_views(client, harness):
     assert view["subagents"][0]["usage"]["source"] == "terminal"
 
 
+def test_pi_root_projection_persists_and_views_separate_sources(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    task_id = task["id"]
+    workflow = pi_route.pi_workflow
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()[0])
+    workflow.record_root(state, "server", "server-run-1", {
+        "status": "completed", "model": "fake/model", "thinking": "low",
+        "usage": {"input": 5, "output": 1, "cache_read": 0, "cache_write": 0,
+                   "total_tokens": 6, "source": "terminal"},
+    })
+    workflow.record_root(state, "worker", "worker-run-1", {
+        "status": "failed", "model": "fake/model", "thinking": "high",
+        "usage": {"input": 30, "output": 5, "cache_read": 4, "cache_write": 3,
+                   "total_tokens": 42, "source": "terminal"},
+    })
+    assert set(state["pi_roots"]) == {"server:server-run-1", "worker:worker-run-1"}
+    # A running snapshot is live-only and must never overwrite persisted history.
+    workflow.record_root(state, "worker", "worker-run-1", {"status": "running"})
+    assert state["pi_roots"]["worker:worker-run-1"]["status"] == "failed"
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task_id))
+    with connect() as conn:
+        view = workflow.view(conn, task_id)
+    assert {(row["source"], row["run_id"]) for row in view["roots"]} == \
+        {("server", "server-run-1"), ("worker", "worker-run-1")}
+    assert all(row["usage"]["source"] == "terminal" for row in view["roots"])
+    assert view["subagents"] == []  # root is not summed into the child ledger
+
+
+def test_v2_server_root_is_persisted_from_the_run_lifecycle(client, harness):
+    task = create(client)
+    view = phase(client, task, "dispatch")
+    assert view["pi"]["roots"]
+    assert all(row["source"] == "server" for row in view["pi"]["roots"])
+    assert all(row["run_id"] for row in view["pi"]["roots"])
+    assert view["pi"]["roots"][0]["status"] == "completed"
+
+
 def test_v2_routine_dispatches_directly_and_publishes_without_review(client, harness, monkeypatch):
     calls = []
     original = pi_route.pi_workflow.model
@@ -470,6 +524,249 @@ def test_v2_unity_uncertainty_telegram_notification_with_reason(client, harness,
     assert held["hold_reason"] == "Unity assignment outcome uncertain; verify Worker journal and remote"
     wait_messages(messages, 1)
     assert "outcome uncertain" in messages[0]
+
+
+def test_v2_worker_failure_reason_reaches_operator_without_secrets(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        worker.send_json({**correlation(assignment), "type": RESULT, "status": "failed",
+                          "error": "Pi Unity phase failed: pi", "reason": "timeout"})
+        held = phase(client, task, "operator")
+    assert held["hold_reason"] == "Unity failed (timeout); reconcile before retrying"
+    assert "phase failed" not in held["hold_reason"]
+    assert "pi" not in held["hold_reason"]
+
+
+def test_transport_timeout_coordination_requires_explicit_margin(monkeypatch):
+    monkeypatch.setattr(settings, "pi_unity_timeout", 30)
+    monkeypatch.setattr(settings, "pi_unity_overhead", 10)
+    monkeypatch.setattr(settings, "pi_worker_timeout", 40)
+    with pytest.raises(ValueError, match="must exceed"):
+        pi_route.pi_worker_transport_timeout()
+    monkeypatch.setattr(settings, "pi_worker_timeout", 41)
+    assert pi_route.pi_worker_transport_timeout() == 41
+
+
+def test_worker_plan_adds_only_validated_accepted_answers():
+    state = {
+        "sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"],
+        "answers": [
+            {"questions": ["Which asset?"], "answer": "Use the cabin."},
+            {"questions": ["raw chat"], "answer": ""},
+            "not-a-dict",
+        ],
+    }
+    plan = pi_route.pi_workflow.worker_plan(state)
+    assert "# Accepted answers" in plan
+    assert "Q: Which asset?" in plan
+    assert "A: Use the cabin." in plan
+    assert "raw chat" not in plan
+    assert "not-a-dict" not in plan
+
+    state["answers"] = [{"questions": [], "answer": "no question"}]
+    assert "# Accepted answers" not in pi_route.pi_workflow.worker_plan(state)
+
+
+def test_question_resume_delta_allows_only_confirmed_answer():
+    workflow = pi_route.pi_workflow
+    state = {
+        "sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"],
+        "answers": [], "worker_questions": ["Which asset?"],
+        "bundle_revision": 1,
+    }
+    state["approved_bundle"] = workflow.bundle_digest(state)
+    workflow.bind_question_checkpoint(state)
+    assert workflow.prepare_question_resume(state) == "no confirmed clarification for the Unity question"
+
+    state["answers"] = [{"questions": ["Which asset?"], "answer": "Use the cabin."}]
+    assert workflow.prepare_question_resume(state) is None
+    assert state["bundle_revision"] == 2
+    assert state["approved_bundle"] == workflow.bundle_digest(state)
+
+    workflow.bind_question_checkpoint(state)
+    state["answers"][0]["answer"] = "Changed after the fact"
+    state["answers"].append({"questions": ["Second?"], "answer": "Second answer."})
+    assert workflow.prepare_question_resume(state) == \
+        "accepted answers changed outside the confirmed clarification"
+
+    assert workflow.prepare_question_resume({"answers": [{"questions": ["q"], "answer": "a"}]}) == \
+        "missing Unity question bundle checkpoint"
+
+
+def test_correlated_answer_uses_only_original_single_question_records():
+    workflow = pi_route.pi_workflow
+    glued = {"answers": [{"questions": ["Which asset?", "Which prefab?"], "answer": "Use the cabin."}]}
+    # The bundle still shows the glued Q&A text, but it is never an exact-match key.
+    plan = workflow.worker_plan({**glued, "sdd": "s", "plan": "p", "criteria": ["c"], "checks": ["v"]})
+    assert "Q: Which asset?; Which prefab?" in plan
+    assert workflow.correlated_answer(glued, ["Which asset?; Which prefab?"]) is None
+    assert workflow.correlated_answer(glued, ["Which asset?"]) is None
+    single = {"answers": [*glued["answers"], {"questions": ["Which asset?"], "answer": "Use the shed."}]}
+    assert workflow.correlated_answer(single, ["which ASSET?"]) == "Use the shed."
+
+
+def test_correlated_answer_never_returns_private_or_oversized_data():
+    workflow = pi_route.pi_workflow
+    for answer in ("Use Bearer abcdefgh12345678 to continue", "y" * (pi_route.ANSWER_LIMIT + 1)):
+        state = {"answers": [{"questions": ["Which asset?"], "answer": answer}]}
+        assert workflow.correlated_answer(state, ["Which asset?"]) is None
+    state = {"answers": [{"questions": ["Which asset?"], "answer": "  Use\n the\t cabin.  "}]}
+    assert workflow.correlated_answer(state, ["Which asset?"]) == "Use the cabin."
+
+
+def test_question_resume_matches_the_recorded_unity_question():
+    workflow = pi_route.pi_workflow
+    state = {
+        "sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"],
+        "answers": [], "bundle_revision": 1, "worker_questions": ["  Which  asset?\nUse\tone.  "],
+    }
+    state["approved_bundle"] = workflow.bundle_digest(state)
+    workflow.bind_question_checkpoint(state)
+    # The accepted pair stores the published single-line form of the recorded question.
+    state["answers"] = [{"questions": ["Which asset? Use one."], "answer": "Use the cabin."}]
+    assert workflow.prepare_question_resume(state) is None
+    workflow.bind_question_checkpoint(state)
+    state["answers"].append({"questions": ["Which prefab?"], "answer": "Use the shed."})
+    assert workflow.prepare_question_resume(state) == \
+        "the confirmed clarification does not match the recorded Unity question"
+    assert state["bundle_revision"] == 2
+    assert state["approved_bundle"] == workflow.bundle_digest({**state, "answers": state["answers"][:1]})
+
+    unrecorded = {"sdd": "s", "plan": "p", "criteria": ["c"], "checks": ["v"],
+                  "answers": [], "bundle_revision": 1}
+    unrecorded["approved_bundle"] = workflow.bundle_digest(unrecorded)
+    workflow.bind_question_checkpoint(unrecorded)
+    unrecorded["answers"] = [{"questions": ["Which asset?"], "answer": "Use the cabin."}]
+    assert workflow.prepare_question_resume(unrecorded) == \
+        "the confirmed clarification does not match the recorded Unity question"
+
+
+def test_v2_unity_answer_with_private_or_oversized_data_holds_operator(client, harness, caplog):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    token = settings.tracker_webhook_secret
+
+    def reopen():
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state.update(issue="issue-a", questions=["Which asset?"], question_id=11,
+                     resume="resolve_question", worker_questions=["Which asset?"])
+        state.pop("held_from", None)
+        with connect() as conn:
+            conn.execute("UPDATE pi_tasks SET phase='question', state=? WHERE task_id=?",
+                         (json.dumps(state), task["id"]))
+
+    for rejected in ("Use Bearer abcdefgh12345678 to continue", "z" * (pi_route.ANSWER_LIMIT + 1)):
+        reopen()
+        response = client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+            "chatId": "issue-a", "text": rejected, "properties": {"replyTo": 11},
+        }))
+        assert response.json() == {"accepted": False}
+        held = phase(client, task, "operator")
+        assert "private data or exceed" in held["hold_reason"]
+        with connect() as conn:
+            saved = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0]
+        assert "answers" not in json.loads(saved)
+        assert rejected not in saved
+    assert "abcdefgh12345678" not in caplog.text
+
+    reopen()
+    safe = client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+        "chatId": "issue-a", "text": "  Use\n the\t cabin.  ", "properties": {"replyTo": 11},
+    }))
+    assert safe.json() == {"accepted": True, "task_id": task["id"]}
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert state["answers"] == [{"questions": ["Which asset?"], "answer": "Use the cabin."}]
+
+
+def test_sanitize_question_publishes_only_bounded_single_line():
+    assert pi_route.sanitize_question("  Which  asset?\nUse\tone.  ") == "Which asset? Use one."
+    assert pi_route.sanitize_question("Which asset?") == "Which asset?"
+    # Bounded to the module limit, keeping the shape callers rely on.
+    long_text = ("Which asset should I use " * 40).strip()
+    bounded = pi_route.sanitize_question(long_text)
+    assert bounded == long_text[:pi_route.QUESTION_LIMIT - 1].rstrip() + "\u2026"
+    assert len(bounded) == pi_route.QUESTION_LIMIT
+    assert pi_route.sanitize_question("abcdefghijklmnop", limit=10) == "abcdefghi\u2026"
+
+
+@pytest.mark.parametrize("value", [None, 1, 1.5, b"bytes", ["Which asset?"], {"q": "a"}, True])
+def test_sanitize_question_refuses_non_text(value):
+    assert pi_route.sanitize_question(value) is None
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\n\t  \n"])
+def test_sanitize_question_refuses_empty_text(value):
+    assert pi_route.sanitize_question(value) is None
+
+
+@pytest.mark.parametrize("value", [
+    "Use Bearer abcdefgh12345678 to continue",
+    "password: hunter2",
+    "token = abc",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "send ghp_abcdefghij1234 upstream",
+    "Open C:\\Users\\me\\cabin.prefab",
+    "\\\\server\\share\\cabin.prefab",
+    "See /home/pi/secret.txt",
+    "Traceback (most recent call last):",
+    "  at app.main (main.py:42)",
+    "a" * 64,
+    "b" * 64,
+])
+def test_sanitize_question_refuses_private_or_dump_shaped_text(value):
+    assert pi_route.sanitize_question(value) is None
+
+
+def test_answer_data_is_bounded_single_line():
+    workflow = pi_route.pi_workflow
+    assert workflow.answer_data("  Use\n the\t cabin.  ") == "Use the cabin."
+    assert workflow.answer_data("x" * pi_route.ANSWER_LIMIT) == "x" * pi_route.ANSWER_LIMIT
+    assert workflow.answer_data("x" * (pi_route.ANSWER_LIMIT + 1)) is None
+    for value in (None, 1, ["Use the cabin."], {"a": "b"}, "", "   \n\t "):
+        assert workflow.answer_data(value) is None
+
+
+def test_correlated_answer_requires_one_exact_normalized_match():
+    workflow = pi_route.pi_workflow
+    state = {"answers": [
+        {"questions": ["Which  asset?"], "answer": "  Use\n the cabin.  "},
+        {"questions": ["Which prefab?"], "answer": "Use the shed."},
+        "not-a-dict",
+    ]}
+    # Exact normalized match only; the answer is carried as bounded single-line data.
+    assert workflow.correlated_answer(state, ["  which ASSET? "]) == "Use the cabin."
+    assert workflow.correlated_answer(state, ["Which cabin?"]) is None
+    # A multi-part question and an empty question stay unresolved.
+    assert workflow.correlated_answer(state, ["Which asset?", "Which prefab?"]) is None
+    assert workflow.correlated_answer(state, []) is None
+    assert workflow.correlated_answer(state, "Which asset?") is None
+    assert workflow.correlated_answer(state, ["   "]) is None
+    assert workflow.correlated_answer({}, ["Which asset?"]) is None
+    assert workflow.correlated_answer({"answers": []}, ["Which asset?"]) is None
+
+
+def test_correlated_answer_refuses_ambiguous_or_oversized_answers():
+    workflow = pi_route.pi_workflow
+    ambiguous = {"answers": [
+        {"questions": ["Which asset?"], "answer": "Use the cabin."},
+        {"questions": ["Which asset?"], "answer": "Use the shed."},
+    ]}
+    assert workflow.correlated_answer(ambiguous, ["which asset?"]) is None
+    repeated = {"answers": [{"questions": ["Which asset?"], "answer": "Use the cabin."}] * 2}
+    assert workflow.correlated_answer(repeated, ["Which asset?"]) == "Use the cabin."
+    oversized = {"answers": [
+        {"questions": ["Which asset?"], "answer": "y" * (pi_route.ANSWER_LIMIT + 1)},
+    ]}
+    assert workflow.correlated_answer(oversized, ["Which asset?"]) is None
 
 
 def test_v2_usage_limit_telegram_notification(client, harness, monkeypatch, tmp_path):
@@ -899,3 +1196,361 @@ def test_v2_dispatch_stop_continue_never_reuses_a_stale_checkpoint(client, harne
                              json={"action": "stop", "checkpoint": stale})
     assert stale_resp.status_code == 409
     assert "Checkpoint changed" in stale_resp.json()["detail"]
+
+
+def test_v2_worker_question_publishes_only_questions_and_resumes_validated(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "question,progress"}
+    link = "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        assert set(assignment["accept"]) == {"question", "progress"}
+        worker.send_json({**correlation(assignment), "type": ROSTER,
+                          "active_agents": [{"id": "agent", "type": "worker", "parent_id": None}],
+                          "subagents": [{"id": "child", "type": "worker", "parent_id": None}],
+                          "root": {"status": "completed"}})
+        worker.send_json({**correlation(assignment), "type": QUESTION,
+                          "questions": ["Which asset?"], "link": link})
+        waiting = phase(client, task, "question")
+    assert waiting["pi"]["questions"] == ["Which asset?"]
+    assert waiting["pi"]["answers"] is None
+    assert waiting["pi"]["worker_questions"] is None
+    pi_route.publish_questions.assert_awaited_once_with("issue-a", ["Which asset?"])
+    assert pi_worker_transport.pending is None
+    assert assignment["run_id"] in pi_worker_transport.dispatched
+    with connect() as conn:
+        bound = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert f"worker:{assignment['run_id']}:child" in bound["pi_subagents"]
+    assert f"worker:{assignment['run_id']}" in bound["pi_roots"]
+
+    token = settings.tracker_webhook_secret
+
+    def answer(issue, reply_to):
+        return client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+            "chatId": issue, "text": "Use the cabin.", "properties": {"replyTo": reply_to},
+        })).json()
+
+    assert answer("issue-a", 11) == {"accepted": True, "task_id": task["id"]}
+    phase(client, task, "dispatch")
+
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        resume = next_assignment(worker)
+        assert resume["run_id"] != assignment["run_id"]
+        assert "prior_run" not in resume and "prior_request_id" not in resume
+        assert resume["guard"] == assignment["guard"]
+        assert "Q: Which asset?" in resume["approved_plan"]
+        assert "A: Use the cabin." in resume["approved_plan"]
+        with connect() as conn:
+            kept = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        assert f"worker:{assignment['run_id']}:child" in kept["pi_subagents"]
+        assert f"worker:{assignment['run_id']}" in kept["pi_roots"]
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, resume, FIRST)
+        done = phase(client, task, "done")
+    assert done["pi"]["sha"] == done["pi"]["approved_sha"] == FIRST
+    assert len(harness.posts) == 1
+
+
+def test_v2_worker_second_question_holds_operator_without_republish(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "question"}
+    link = "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        first = next_assignment(worker)
+        worker.send_json({**correlation(first), "type": QUESTION,
+                          "questions": ["Which asset?"], "link": link})
+        phase(client, task, "question")
+    assert pi_route.publish_questions.await_count == 1
+    token = settings.tracker_webhook_secret
+    answer = client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+        "chatId": "issue-a", "text": "Use the cabin.", "properties": {"replyTo": 11},
+    }))
+    assert answer.json()["accepted"] is True
+    phase(client, task, "dispatch")
+
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        resume = next_assignment(worker)
+        worker.send_json({**correlation(resume), "type": QUESTION,
+                          "questions": ["Still blocked?"], "link": link})
+        held = phase(client, task, "operator")
+    assert held["pi"]["worker_questions"] == ["Still blocked?"]
+    assert "Second blocking question" in held["hold_reason"]
+    assert pi_route.publish_questions.await_count == 1
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "operator"
+
+
+def test_v2_unsafe_question_holds_operator_without_publish(client, harness, monkeypatch):
+    task = create(client)
+    monkeypatch.setattr(pi_route.pi_workflow, "schedule", lambda: None)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    checkpoint = {**state, "held_from": "submitted_question"}
+
+    published = client.portal.call(pi_route.pi_workflow.ask, task, checkpoint, "resolve_question",
+                                   ["Open C:\\Users\\me\\cabin.prefab?"])
+    assert published is False
+    pi_route.publish_questions.assert_not_awaited()
+    held = client.get(f"/api/tasks/{task['id']}").json()
+    assert held["pi"]["phase"] == "operator"
+    assert held["pi"]["questions"] is None
+    assert "private data" in held["hold_reason"]
+
+    # A safe question from the same checkpoint is still published normally.
+    published = client.portal.call(pi_route.pi_workflow.ask, task, dict(checkpoint), "resolve_question",
+                                   ["  Which  asset?\nUse one?  "])
+    assert published is True
+    pi_route.publish_questions.assert_awaited_once_with("issue-a", ["Which asset? Use one?"])
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["questions"] == ["Which asset? Use one?"]
+
+
+def test_v2_worker_question_mismatch_holds_operator_without_redispatch(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "question"}
+    link = "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        worker.send_json({**correlation(assignment), "type": QUESTION,
+                          "questions": ["Which asset?"], "link": link})
+        phase(client, task, "question")
+    # The branch appeared while the question was open: the validated resume must fail closed.
+    harness.remote[task["branch_name"]] = FIRST
+    token = settings.tracker_webhook_secret
+    answer = client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+        "chatId": "issue-a", "text": "Use the cabin.", "properties": {"replyTo": 11},
+    }))
+    assert answer.json()["accepted"] is True
+    held = phase(client, task, "operator")
+    assert held["pi"]["phase"] == "operator"
+    assert "resolve_question" in held["hold_reason"]
+    harness.gh.assert_not_called()
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "operator"
+
+
+def test_v2_worker_question_checkpoint_binds_approved_bundle(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "question"}
+    link = "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        worker.send_json({**correlation(assignment), "type": QUESTION,
+                          "questions": ["Which asset?"], "link": link})
+        phase(client, task, "question")
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert state["question_bundle_revision"] == state["bundle_revision"]
+    assert state["question_approved_bundle"] == state["approved_bundle"]
+    assert state["question_contract_digest"] == pi_route.pi_workflow.contract_digest(state)
+    assert state["question_answers_digest"] == pi_route.pi_workflow.answers_digest([])
+
+
+def test_v2_worker_question_resume_rejects_contract_drift(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "question"}
+    link = "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        worker.send_json({**correlation(assignment), "type": QUESTION,
+                          "questions": ["Which asset?"], "link": link})
+        phase(client, task, "question")
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["plan"] += " (drifted while the question was open)"
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    token = settings.tracker_webhook_secret
+    answer = client.post(f"/api/webhooks/tracker?token={token}", json=dict(event="chat_message-created", data={
+        "chatId": "issue-a", "text": "Use the cabin.", "properties": {"replyTo": 11},
+    }))
+    assert answer.json()["accepted"] is True
+    held = phase(client, task, "operator")
+    assert held["pi"]["phase"] == "operator"
+    assert "drift" in held["hold_reason"]
+    harness.gh.assert_not_called()
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "operator"
+
+
+def test_v2_manual_resume_question_requires_answer_and_limit(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            state.update({
+                "held_from": "submitted_question",
+                "run_id": "1" * 32,
+                "request_id": "2" * 32,
+                "guard": {"repo": "owner/unity", "base": MAIN, "branch_exists": False},
+                "answers": [],
+                "worker_questions": ["Which asset?"],
+                "worker_question_iterations": 0,
+                "url": REPO,
+                "repo": "owner/unity",
+            })
+            state["bundle_revision"] = 1
+            state["approved_bundle"] = pi_route.pi_workflow.bundle_digest(state)
+            state["question_bundle_revision"] = state["bundle_revision"]
+            state["question_approved_bundle"] = state["approved_bundle"]
+            state["question_contract_digest"] = pi_route.pi_workflow.contract_digest(state)
+            state["question_answers_digest"] = pi_route.pi_workflow.answers_digest(state["answers"])
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+
+        resume = f"/api/tasks/{task['id']}/pi/resume"
+        result = client.post(resume, json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 409, result.text
+        assert "Answer the published question" in result.json()["detail"]
+
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            state["answers"] = [{"questions": ["Which asset?"], "answer": "Use the cabin."}]
+            conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+
+        result = client.post(resume, json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 202, result.text
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            assert state["worker_resume"] is True
+
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            state["held_from"] = "submitted_question"
+            state["worker_resume"] = False
+            state["worker_question_iterations"] = 1
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+
+        result = client.post(resume, json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 409, result.text
+        assert "Second blocking question" in result.json()["detail"]
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+
+
+def test_v2_durable_reserve_blocks_another_task_until_reconciled(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task_a = create(client, "A")
+        task_b = create(client, "B")
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    a_run, b_run, request_id = "1" * 32, "2" * 32, "3" * 32
+    with connect() as conn:
+        state_a = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_a["id"],)).fetchone()[0])
+        state_a["held_from"] = "submitted"
+        state_a["run_id"] = a_run
+        state_a["durable_reserve"] = a_run
+        conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?", (json.dumps(state_a), task_a["id"]))
+        state_b = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_b["id"],)).fetchone()[0])
+        state_b["run_id"] = b_run
+        state_b.pop("request_id", None)
+        state_b.pop("durable_reserve", None)
+        conn.execute("UPDATE pi_tasks SET phase='submitted', state=? WHERE task_id=?", (json.dumps(state_b), task_b["id"]))
+
+    with pytest.raises(PiWorkerUncertain):
+        pi_route.pi_workflow.reserve_worker(task_b["id"], {"run_id": b_run, "request_id": request_id})
+
+    # Operator reconciliation clears the reservation; the other task may then dispatch.
+    with connect() as conn:
+        state_a = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_a["id"],)).fetchone()[0])
+        state_a.pop("durable_reserve", None)
+        state_a.pop("request_id", None)
+        state_a.pop("held_from", None)
+        conn.execute("UPDATE pi_tasks SET phase='dispatch', state=? WHERE task_id=?", (json.dumps(state_a), task_a["id"]))
+    pi_route.pi_workflow.reserve_worker(task_b["id"], {"run_id": b_run, "request_id": request_id})
+    with connect() as conn:
+        reserved = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_b["id"],)).fetchone()[0])
+    assert reserved["durable_reserve"] == b_run
+    assert reserved["request_id"] == request_id
+
+
+def test_v2_known_failed_terminal_releases_durable_reserve(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+
+    async def scenario():
+        pi_worker_transport.socket = AsyncMock()
+        pi_worker_transport.guarded = True
+        outcome = asyncio.create_task(pi_route.pi_workflow.dispatch_v2(
+            {"id": task["id"], "branch_name": task["branch_name"]}, state))
+        await asyncio.sleep(0)
+        request = pi_worker_transport.socket.send_json.call_args.args[0]
+        pi_worker_transport.receive(pi_worker_transport.socket, {**correlation(request), "type": RESULT,
+                                     "status": "failed", "error": "Unity failed"})
+        await outcome
+
+    asyncio.run(scenario())
+    with connect() as conn:
+        row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
+    assert row["phase"] == "operator"
+    saved = json.loads(row["state"])
+    assert "durable_reserve" not in saved
+    assert saved["worker_failure_reason"] == "unknown"
+
+
+def test_v2_worker_question_not_started_publication_resumes(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    state.update(worker_questions=["Which asset?"], publish_started=False,
+                 held_from="submitted_question", question_id=None)
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='publishing_question', state=? WHERE task_id=?",
+                     (json.dumps(state), task["id"]))
+
+    client.portal.call(pi_route.pi_workflow.recover)
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "publishing_question"
+    phase(client, task, "question")
+    pi_route.publish_questions.assert_awaited_once_with("issue-a", ["Which asset?"])
+
+
+def test_v2_in_flight_question_publication_holds_for_confirmation(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    state.update(questions=["Which asset?"], issue="issue-a", resume="resolve_question",
+                 publish_started=True, question_id=None)
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='publishing_question', state=? WHERE task_id=?",
+                     (json.dumps(state), task["id"]))
+
+    client.portal.call(pi_route.pi_workflow.recover)
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["phase"] == "operator"
+    assert view["pi"]["questions"] is None
+    with connect() as conn:
+        saved = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert saved["held_from"] == "publishing_question"
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert pi_route.publish_questions.await_count == 0

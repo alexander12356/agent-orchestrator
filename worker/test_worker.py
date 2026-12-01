@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -376,6 +377,18 @@ def test_limit_is_reported_only_by_error_lines():
     assert not module.rate_limited_line('{"type":"assistant","message":{"content":[{"type":"text","text":"rate limit"}]}}')
 
 
+def test_pi_failure_reason_is_exact_signal_not_duration():
+    from pi_adapter import PiError, PiResult
+
+    assert module.pi_failure_reason(exc=PiError("deadline exceeded", reason="timeout")) == "timeout"
+    assert module.pi_failure_reason(exc=TimeoutError()) == "timeout"
+    assert module.pi_failure_reason(result=PiResult("started", "", "aborted", None, ())) == "aborted"
+    assert module.pi_failure_reason(result=PiResult("started", "", "error", "provider failure", ())) == "provider"
+    assert module.pi_failure_reason(exc=RuntimeError("boom")) == "unknown"
+    assert module.sanitize_pi_failure_reason("timeout") == "timeout"
+    assert module.sanitize_pi_failure_reason("duration") == "unknown"
+
+
 def run_cli(tmp_path, body, messages=None, run_id=None):
     worker = make_worker(tmp_path)
     script = tmp_path / 'cli.py'
@@ -730,7 +743,7 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
     from unittest.mock import AsyncMock
     from uuid import uuid4
 
-    from pi_adapter import ActiveAgent, PiResult, Subagent, SubagentUsage
+    from pi_adapter import ActiveAgent, PiResult, RootSnapshot, Subagent, SubagentUsage
 
     async def scenario():
         worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
@@ -744,7 +757,7 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         worker.send = AsyncMock()
         commands = []
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
             assert path == checkout and config is worker.pi_config
             assert "approved plan body" in prompt and "review body" in prompt
             agent = ActiveAgent("one", "worker", "parent")
@@ -752,6 +765,9 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
             if on_subagents is not None:
                 on_subagents((Subagent("one", "worker", parent_id="parent", status="running",
                                        usage=SubagentUsage(7, 2, 1, 1, 11, "messages")),))
+            if on_root_snapshot is not None:
+                on_root_snapshot(RootSnapshot(status="completed", model="fake/model", thinking="low",
+                                              usage=SubagentUsage(30, 5, 4, 3, 42, "terminal")))
             await asyncio.sleep(0)
             return PiResult("started", "implemented", "stop", None, (agent,) if failure == "active" else ())
 
@@ -761,9 +777,14 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
 
         async def checked(argv, cwd):
             assert cwd == checkout
-            commands.append(argv[1])
+            if argv[1] in ("diff", "ls-files"):
+                return ""
             if argv[1] == "status":
+                if "--porcelain=v1" in argv:
+                    return " M file"
+                commands.append(argv[1])
                 return " M file"
+            commands.append(argv[1])
             if argv[1] == "rev-parse":
                 return "b" * 40
             if argv[1] == "push":
@@ -786,19 +807,30 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         assert messages[0]["active_agents"] == [{"id": "one", "type": "worker", "parent_id": "parent"}]
         assert messages[0]["subagents"][0]["id"] == "one"
         assert messages[0]["subagents"][0]["usage"]["total_tokens"] == 11
+        assert messages[0]["root"]["status"] == "completed"
+        assert messages[0]["root"]["usage"]["total_tokens"] == 42
         assert messages[1]["active_agents"] == []
         assert messages[1]["subagents"] == messages[0]["subagents"]
+        assert messages[1]["root"] == messages[0]["root"]
         result = messages[-1]
         if failure == "active":
             assert commands == [] and result["status"] == "failed"
+            assert result["reason"] == "unknown"
         elif failure == "unity":
             assert commands == ["fake-unity"] and result["status"] == "failed"
+            assert result["reason"] == "unknown"
         else:
             assert commands == ["fake-unity", "status", "add", "commit", "rev-parse", "push"]
             assert result["sha"] == "b" * 40
             assert result["status"] == ("uncertain" if failure else "completed")
+            if failure:
+                assert result["reason"] == "unknown"
+            else:
+                assert "reason" not in result
         journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
-        assert json.loads(journal.read_text(encoding="utf-8"))["status"] == result["status"]
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == result["status"]
+        assert saved.get("reason") == result.get("reason")
         worker.publish.assert_not_awaited()
         worker.upsert_pr.assert_not_awaited()
         # A fresh worker instance still must not execute a reused run ID.
@@ -809,6 +841,52 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         await fresh.assign_pi({**request, "request_id": uuid4().hex})
         fresh.prepare_pi_worktree.assert_not_awaited()
         assert fresh.send.call_args.args[0]["status"] == "uncertain"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("aborted", "aborted"), ("provider", "provider"), ("timeout", "timeout"),
+])
+def test_pi_assign_reports_sanitized_reason_and_prompt_rules(tmp_path, monkeypatch, mode, reason):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError, PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, "a" * 40))
+        worker.check_pi_checkout = AsyncMock()
+        worker.checked = AsyncMock(return_value="")
+        worker.send = AsyncMock()
+        seen_prompt = {}
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            seen_prompt["prompt"] = prompt
+            if mode == "timeout":
+                raise PiError("Pi RPC deadline exceeded", reason="timeout")
+            if mode == "aborted":
+                return PiResult("started", "", "aborted", None, ())
+            return PiResult("started", "", "error", "provider failure", ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="approved plan body", review_notes="review body")
+        await worker.assign_pi(request)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "failed"
+        assert result["reason"] == reason
+        assert "YouGile" in seen_prompt["prompt"]
+        assert "blocker" in seen_prompt["prompt"]
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["reason"] == reason
 
     asyncio.run(scenario())
 
@@ -901,3 +979,885 @@ def test_guarded_pi_worker_checks_push_url_and_leases_the_approved_base(tmp_path
         model.assert_not_awaited()
         worker.prepare_pi_worktree.assert_not_awaited()
         assert not pushes and worker.send.call_args.args[0]['status'] == 'failed'
+
+
+def test_pi_soft_deadline_and_fingerprint_helpers(tmp_path):
+    assert module.pi_soft_deadline(1800) == 1770.0
+    assert module.pi_soft_deadline(10) == 9.0
+    assert module.split_nul_paths('a\0b\0') == ['a', 'b']
+    file = tmp_path / 'file.txt'
+    file.write_text('data', encoding='utf-8')
+    assert module.file_sha256(file) == hashlib.sha256(b'data').hexdigest()
+    assert module.file_sha256(tmp_path / 'missing') is None
+
+
+def test_pi_worktree_snapshot_groups_staged_tracked_untracked(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+    (path / 'Staged.cs').write_text('staged', encoding='utf-8')
+    (path / 'Tracked.cs').write_text('tracked', encoding='utf-8')
+    (path / 'New.cs').write_text('new', encoding='utf-8')
+
+    async def checked(argv, cwd):
+        assert cwd == path
+        if argv[1] == 'diff' and '--cached' in argv:
+            return 'Staged.cs\0'
+        if argv[1] == 'diff':
+            return 'Tracked.cs\0'
+        if argv[1] == 'ls-files':
+            return 'New.cs\0'
+        if argv[1] == 'status':
+            return ' M Tracked.cs\n?? New.cs\n'
+        return ''
+
+    worker.checked = checked
+    snapshot = asyncio.run(worker.pi_worktree_snapshot(path))
+    assert snapshot['staged'] == {'Staged.cs': hashlib.sha256(b'staged').hexdigest()}
+    assert snapshot['tracked'] == {'Tracked.cs': hashlib.sha256(b'tracked').hexdigest()}
+    assert snapshot['untracked'] == {'New.cs': hashlib.sha256(b'new').hexdigest()}
+    assert snapshot['status'] == ' M Tracked.cs\n?? New.cs\n'
+
+
+def test_pi_commit_path_policy_helpers():
+    assert module.safe_pi_path('Assets/Scripts/Player.cs')
+    for unsafe in ('', '/etc/passwd', 'C:/secrets.txt', 'Assets\\Player.cs', 'Assets/../Secret.cs',
+                   'Assets/.git/config', 'Assets//Player.cs', 'Assets/Player.cs\n', None, 5):
+        assert not module.safe_pi_path(unsafe)
+    assert module.pi_local_path('Library/Artifact')
+    assert module.pi_local_path('Temp/obj/Player.cs')
+    assert not module.pi_local_path('Assets/Library/Player.cs')
+    assert module.pi_denied_path('00_yougile_chat.md')
+    assert module.pi_denied_path('Exports/YouGile-board.json')
+    assert module.pi_denied_path('chat-export.md')
+    assert module.pi_denied_path('.env')
+    assert module.pi_denied_path('Assets/Keys/server.pem')
+    assert module.pi_denied_path('orchestrator-pr.json')
+    assert not module.pi_denied_path('Assets/Scripts/Player.cs')
+    assert module.pi_path_violation('M', 'Assets/Scripts/Player.cs') is None
+    assert module.pi_path_violation('D', 'Assets/Scripts/Player.cs') is None
+    assert module.pi_path_violation('T', 'Assets/Scripts/Player.cs') is None
+    assert module.pi_path_violation('A', 'Assets/Scripts/New.cs') == 'not tracked at the base commit'
+    assert module.pi_path_violation('?', 'Assets/Scripts/New.cs') == 'not tracked at the base commit'
+    assert module.pi_path_violation('M', 'Library/Artifact') == 'local generated path'
+    assert module.pi_path_violation('M', 'Assets/Keys/server.pem') == 'denied tracker/secret/local path'
+    assert module.pi_path_violation('M', '../Secret.cs') == 'unsafe path'
+
+
+def test_commit_pi_worktree_stages_tracked_changes_only(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+    (path / 'Tracked.cs').write_text('tracked', encoding='utf-8')
+    library = path / 'Library'
+    library.mkdir()
+    (library / 'Artifact').write_text('generated', encoding='utf-8')
+    checkpoint = {'run_id': 'a' * 32, 'fingerprint': {'untracked': {}}}
+    commands = []
+    staged = {'value': ''}
+
+    async def checked(argv, cwd):
+        commands.append(argv)
+        if argv[1] == 'status':
+            return ' M Tracked.cs\n?? Library/Artifact\n'
+        if argv[1] == 'diff' and '--cached' in argv:
+            return staged['value']
+        if argv[1] == 'add':
+            assert argv == ['git', 'add', '-u']
+            staged['value'] = 'M\0Tracked.cs\0'
+            return ''
+        return ''
+
+    worker.checked = checked
+    asyncio.run(worker.commit_pi_worktree(path, checkpoint, 42))
+    assert ['git', 'add', '-A'] not in commands
+    assert ['git', 'add', '-u'] in commands
+    assert ['git', 'commit', '-m', 'feat: implement task 42'] in commands
+    assert not any(argv[:2] == ['git', 'add'] and argv[2:] != ['-u'] for argv in commands)
+    assert not any('Library' in arg for argv in commands for arg in argv)
+
+
+def test_commit_pi_worktree_blocks_tracker_export_left_untracked(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+    (path / 'Tracked.cs').write_text('tracked', encoding='utf-8')
+    export = path / '00_yougile_chat.md'
+    export.write_text('tracker chat', encoding='utf-8')
+    checkpoint = {'run_id': 'b' * 32, 'fingerprint': {'untracked': {'00_yougile_chat.md': 'x'}}}
+    commands = []
+
+    async def checked(argv, cwd):
+        commands.append(argv)
+        if argv[1] == 'status':
+            return ' M Tracked.cs\n?? 00_yougile_chat.md\n'
+        if argv[1] == 'ls-files':
+            return '00_yougile_chat.md\0'
+        return ''
+
+    worker.checked = checked
+    with pytest.raises(module.PiPathPolicyError, match='00_yougile_chat.md'):
+        asyncio.run(worker.commit_pi_worktree(path, checkpoint, 42))
+    assert [argv for argv in commands if argv[1] in ('add', 'commit')] == []
+    assert export.read_text(encoding='utf-8') == 'tracker chat'
+    report = worker.worktrees / '.pi-runs' / f"{'b' * 32}-blocked-paths.txt"
+    assert '00_yougile_chat.md' in report.read_text(encoding='utf-8')
+
+
+def test_commit_pi_worktree_blocks_pre_staged_undeclared_path(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+    (path / 'Tracked.cs').write_text('tracked', encoding='utf-8')
+    new = path / 'New.cs'
+    new.write_text('new', encoding='utf-8')
+    commands = []
+
+    async def checked(argv, cwd):
+        commands.append(argv)
+        if argv[1] == 'status':
+            return 'A  New.cs\n M Tracked.cs\n'
+        if argv[1] == 'diff' and '--cached' in argv:
+            return 'A\0New.cs\0'
+        return ''
+
+    worker.checked = checked
+    with pytest.raises(module.PiPathPolicyError, match='pre-staged') as blocked:
+        asyncio.run(worker.commit_pi_worktree(path, {'run_id': 'c' * 32}, 42))
+    assert 'New.cs' in str(blocked.value)
+    assert [argv for argv in commands if argv[1] in ('add', 'commit')] == []
+    assert new.read_text(encoding='utf-8') == 'new'
+
+
+def test_commit_pi_worktree_rechecks_final_staged_diff(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+    (path / 'Tracked.cs').write_text('tracked', encoding='utf-8')
+    commands = []
+    staged = {'value': ''}
+
+    async def checked(argv, cwd):
+        commands.append(argv)
+        if argv[1] == 'status':
+            return ' M Tracked.cs\n'
+        if argv[1] == 'diff' and '--cached' in argv:
+            return staged['value']
+        if argv[1] == 'add':
+            staged['value'] = 'A\0Assets/Injected.cs\0'
+        return ''
+
+    worker.checked = checked
+    with pytest.raises(module.PiPathPolicyError, match='staged'):
+        asyncio.run(worker.commit_pi_worktree(path, {}, 42))
+    assert ['git', 'commit', '-m', 'feat: implement task 42'] not in commands
+
+
+def test_pi_assign_stops_before_commit_on_untracked_tracker_export(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True)
+        (path / "Tracked.cs").write_text("tracked", encoding="utf-8")
+        (path / "00_yougile_chat.md").write_text("tracker chat", encoding="utf-8")
+        worker.prepare_pi_worktree = AsyncMock(return_value=(path, "a" * 40))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        commands = []
+
+        async def checked(argv, cwd):
+            commands.append(argv)
+            if argv[1] == "status":
+                return " M Tracked.cs\n?? 00_yougile_chat.md\n"
+            if argv[1] == "ls-files":
+                return "00_yougile_chat.md\0"
+            return ""
+
+        worker.checked = checked
+        run_id = uuid4().hex
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="approved plan body", review_notes="",
+                       guard=dict(repo="owner/unity", base="a" * 40, branch_exists=True))
+        await worker.assign_pi(request)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "failed"
+        assert result["error"] == "Pi Unity phase failed: commit"
+        assert all(argv[:2] not in (["git", "add"], ["git", "commit"], ["git", "push"])
+                   for argv in commands)
+        assert (path / "00_yougile_chat.md").read_text(encoding="utf-8") == "tracker chat"
+        report = worker.worktrees / ".pi-runs" / f"{run_id}-blocked-paths.txt"
+        assert "00_yougile_chat.md" in report.read_text(encoding="utf-8")
+
+    asyncio.run(scenario())
+
+
+def _write_pi_checkpoint(worker, run_id, status='pi_finished', *, checkpoint=None, guard=True):
+    from uuid import uuid4
+
+    directory = worker.worktrees / '.pi-runs'
+    directory.mkdir(parents=True, exist_ok=True)
+    base = 'a' * 40
+    path = worker.worktrees / 'pi-task-1'
+    path.mkdir(parents=True, exist_ok=True)
+    (path / '.git').write_text('gitdir: test', encoding='utf-8')
+    checkpoint = checkpoint or {
+        'phase': 'pi_finished', 'task_id': 1, 'run_id': run_id, 'request_id': uuid4().hex,
+        'branch_name': 'Agent-Orchestrator/task-1', 'repo': 'owner/unity',
+        'ref': 'refs/heads/Agent-Orchestrator/task-1', 'base': base, 'head': base,
+        'worktree': str(path), 'prior_run': None,
+        'lease': {'branch_exists': True, 'base': base}, 'fingerprint': {'marker': 'fp'},
+    }
+    data = {
+        'version': 1, 'run_id': run_id, 'request_id': checkpoint['request_id'],
+        'task_id': 1, 'branch_name': 'Agent-Orchestrator/task-1',
+        'status': status, 'checkpoint': checkpoint,
+    }
+    if guard:
+        data['guard'] = {'repo': 'owner/unity', 'base': base, 'branch_exists': True}
+    journal = directory / f'{run_id}.json'
+    journal.write_text(json.dumps(data), encoding='utf-8')
+    return checkpoint
+
+
+def test_reconcile_pi_fails_closed_on_unknown_identity_fingerprint_and_lease(tmp_path):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    base = 'a' * 40
+    checkpoint = _write_pi_checkpoint(worker, run_id)
+    worker.check_pi_checkout = AsyncMock()
+    worker.check_pi_origin = AsyncMock()
+    worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'fp'})
+
+    _write_pi_checkpoint(worker, run_id, status='started', checkpoint=checkpoint)
+    with pytest.raises(RuntimeError, match='no safe continuation'):
+        asyncio.run(worker.reconcile_pi(run_id))
+
+    _write_pi_checkpoint(worker, run_id, checkpoint={**checkpoint, 'run_id': '0' * 32})
+    with pytest.raises(RuntimeError, match='run identity mismatch'):
+        asyncio.run(worker.reconcile_pi(run_id))
+
+    _write_pi_checkpoint(worker, run_id, checkpoint={**checkpoint, 'task_id': 2})
+    with pytest.raises(RuntimeError, match='task identity mismatch'):
+        asyncio.run(worker.reconcile_pi(run_id, task_id=1))
+
+    _write_pi_checkpoint(worker, run_id, checkpoint={**checkpoint, 'lease': None})
+    with pytest.raises(RuntimeError, match='no valid push lease'):
+        asyncio.run(worker.reconcile_pi(run_id))
+
+    _write_pi_checkpoint(worker, run_id, checkpoint=checkpoint)
+    worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'changed'})
+    with pytest.raises(RuntimeError, match='fingerprint changed'):
+        asyncio.run(worker.reconcile_pi(run_id))
+
+
+def test_resume_pi_dry_run_and_execute_commit_push(tmp_path):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    worker.unity = 'fake-unity'
+    run_id = uuid4().hex
+    base, sha = 'a' * 40, 'b' * 40
+    checkpoint = _write_pi_checkpoint(worker, run_id)
+    worker.check_pi_checkout = AsyncMock()
+    worker.check_pi_origin = AsyncMock()
+    worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'fp'})
+    worker.execute = AsyncMock(return_value=(0, ''))
+    commands = []
+
+    async def checked(argv, cwd):
+        commands.append(argv)
+        if argv[1] == 'rev-parse':
+            return sha
+        return ''
+
+    worker.checked = checked
+    plan = asyncio.run(worker.resume_pi(run_id, task_id=1))
+    assert plan['action'] == 'commit-and-push'
+    assert commands == []
+
+    result = asyncio.run(worker.resume_pi(run_id, task_id=1, execute=True))
+    assert result['status'] == 'completed'
+    assert result['sha'] == sha
+    ref = 'refs/heads/Agent-Orchestrator/task-1'
+    assert ['git', 'push', f'--force-with-lease={ref}:{base}', 'origin', f'{sha}:{ref}'] in commands
+    journal = json.loads((worker.worktrees / '.pi-runs' / f'{run_id}.json').read_text(encoding='utf-8'))
+    assert journal['status'] == 'completed'
+    assert journal['sha'] == sha
+
+
+def test_parse_pi_questions_strict_and_bounded():
+    assert module.parse_pi_questions('{"questions":["Which asset?"]}') == ["Which asset?"]
+    assert module.parse_pi_questions('{"questions":["  a  ","b"]}') == ["a", "b"]
+    assert module.parse_pi_questions("implemented") is None
+    assert module.parse_pi_questions('{"questions":[]}') is None
+    assert module.parse_pi_questions('{"questions":[""]}') is None
+    assert module.parse_pi_questions('{"questions":["x" * 2001]}') is None
+    assert module.parse_pi_questions('{"questions":["a"],"extra":1}') is None
+    assert module.parse_pi_questions('{"questions":["a"]} trailing') is None
+
+
+def test_pi_question_link_is_safe():
+    guard = {"repo": "owner/unity", "base": "a" * 40, "branch_exists": True}
+    assert module.pi_question_link(guard, "Agent-Orchestrator/task-1") == \
+        "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+    assert module.pi_question_link(None, "Agent-Orchestrator/task-1") is None
+    assert module.pi_question_link({"repo": "../bad"}, "Agent-Orchestrator/task-1") is None
+
+
+def test_pi_assign_question_emits_terminal_question_and_checkpoints_without_unity(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock()
+
+        async def checked(argv, cwd):
+            return ""
+
+        worker.checked = checked
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            assert "YouGile" in prompt and "blocker" in prompt
+            return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["question"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert [message["type"] for message in messages] == ["PI_UNITY_ROSTER", "PI_UNITY_QUESTION"]
+        question = messages[-1]
+        assert question["questions"] == ["Which asset?"]
+        assert question["link"] == "https://github.com/owner/unity/tree/Agent-Orchestrator/task-1"
+        assert "worktree" not in json.dumps(question)
+        worker.execute.assert_not_awaited()
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_question"
+        assert saved["checkpoint"]["phase"] == "pi_question"
+        assert saved["checkpoint"]["head"] == base
+        assert saved["questions"] == ["Which asset?"]
+
+    asyncio.run(scenario())
+
+
+def test_pi_assign_progress_only_with_accept_and_question_without_capability_fails(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.send = AsyncMock()
+        worker.checked = AsyncMock(return_value="")
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["progress"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        progress = [message for message in messages if message["type"] == "PI_UNITY_PROGRESS"]
+        assert [message["phase"] for message in progress] == ["prepare", "pi"]
+        assert not any(message["type"] == "PI_UNITY_QUESTION" for message in messages)
+        assert messages[-1]["type"] == "PI_UNITY_RESULT"
+        assert messages[-1]["status"] == "failed"
+        assert messages[-1]["reason"] == "unknown"
+
+    asyncio.run(scenario())
+
+
+def test_pi_ack_marks_question_journal_acked(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    base = "a" * 40
+    checkpoint = {
+        "phase": "pi_question", "task_id": 1, "run_id": run_id, "request_id": uuid4().hex,
+        "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+        "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+        "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
+        "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+    }
+    _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+    journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+    saved = json.loads(journal.read_text(encoding="utf-8"))
+    assert "acked" not in saved
+    worker.acknowledge_pi({"version": 1, "type": "PI_UNITY_ACK", "run_id": run_id,
+                           "request_id": checkpoint["request_id"], "task_id": 1})
+    saved = json.loads(journal.read_text(encoding="utf-8"))
+    assert saved["acked"] is True
+
+
+def test_pi_assign_resume_validates_question_checkpoint_and_continues(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        request_id = uuid4().hex
+        base, sha = "a" * 40, "b" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        checkpoint = {
+            "phase": "pi_question", "task_id": 1, "run_id": run_id, "request_id": request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        worker.prepare_pi_worktree = AsyncMock()
+
+        async def checked(argv, cwd):
+            if argv[1] == "rev-parse":
+                return sha
+            return ""
+
+        worker.checked = checked
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            assert "Continue this Unity task" in prompt
+            assert "Q: Which asset?" in prompt and "A: Use the cabin." in prompt
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan\n\n# Accepted answers\nQ: Which asset?\nA: Use the cabin.",
+                       review_notes="", accept=["question", "progress"],
+                       prior_run=run_id, prior_request_id=request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert any(item["type"] == "PI_UNITY_ROSTER" for item in messages)
+        assert messages[-1]["type"] == "PI_UNITY_RESULT"
+        assert messages[-1]["status"] == "completed"
+        worker.prepare_pi_worktree.assert_not_awaited()
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "completed"
+        assert saved["sha"] == sha
+
+    asyncio.run(scenario())
+
+
+def test_pi_ack_requires_full_correlation(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    checkpoint = _write_pi_checkpoint(worker, run_id, status="pi_question")
+    journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+    good = {"version": 1, "type": "PI_UNITY_ACK", "run_id": run_id,
+            "request_id": checkpoint["request_id"], "task_id": checkpoint["task_id"]}
+    worker.acknowledge_pi(good)
+    saved = json.loads(journal.read_text(encoding="utf-8"))
+    assert saved["acked"] is True
+
+    for bad in (dict(good, request_id=uuid4().hex), dict(good, task_id=checkpoint["task_id"] + 1),
+                dict(good, version=2)):
+        _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+        worker.acknowledge_pi(bad)
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert "acked" not in saved
+
+
+def test_consume_pi_question_is_single_use(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    request_id = uuid4().hex
+    base = "a" * 40
+    checkpoint = {
+        "phase": "pi_question", "task_id": 1, "run_id": run_id, "request_id": request_id,
+        "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+        "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+        "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
+        "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+    }
+    _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+    resume_request_id = uuid4().hex
+    data = worker.consume_pi_question(run_id, task_id=1, prior_request_id=request_id,
+                                      resume_request_id=resume_request_id)
+    assert data["status"] == "resuming"
+    assert data["resume_request_id"] == resume_request_id
+    with pytest.raises(module.PiQuestionUnavailable):
+        worker.consume_pi_question(run_id, task_id=1, prior_request_id=request_id,
+                                   resume_request_id=uuid4().hex)
+
+
+def test_pi_resume_consumes_prior_before_pi_and_rejects_duplicate(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base, sha = "a" * 40, "b" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        checkpoint = {
+            "phase": "pi_question", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        worker.prepare_pi_worktree = AsyncMock()
+        launches = []
+
+        async def checked(argv, cwd):
+            if argv[1] == "rev-parse":
+                return sha
+            return ""
+
+        worker.checked = checked
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+            launches.append(path)
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+
+        def resume_message(request_id):
+            return dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                        request_id=request_id, branch_name="Agent-Orchestrator/task-1",
+                        approved_plan="plan\n\n# Accepted answers\nQ: Which asset?\nA: Use the cabin.",
+                        review_notes="", accept=["question", "progress"],
+                        prior_run=run_id, prior_request_id=prior_request_id,
+                        guard=dict(repo="owner/unity", base=base, branch_exists=True))
+
+        await asyncio.gather(
+            worker.assign_pi_resume(resume_message(uuid4().hex)),
+            worker.assign_pi_resume(resume_message(uuid4().hex)),
+        )
+
+        assert len(launches) == 1
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "completed"
+        assert saved["sha"] == sha
+
+    asyncio.run(scenario())
+
+
+
+def test_pi_ack_rejects_mistyped_correlation(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    checkpoint = _write_pi_checkpoint(worker, run_id, status='pi_question')
+    journal = worker.worktrees / '.pi-runs' / f'{run_id}.json'
+    good = {'version': 1, 'type': 'PI_UNITY_ACK', 'run_id': run_id,
+            'request_id': checkpoint['request_id'], 'task_id': checkpoint['task_id']}
+
+    # ``True == 1`` in Python: a bool must never confirm the int identity of the journal.
+    for bad in (dict(good, task_id=True), dict(good, version=True),
+                dict(good, task_id=1.0), dict(good, run_id=run_id.upper()),
+                {key: value for key, value in good.items() if key != 'request_id'}):
+        worker.acknowledge_pi(bad)
+        saved = json.loads(journal.read_text(encoding='utf-8'))
+        assert 'acked' not in saved, bad
+
+    worker.acknowledge_pi(good)
+    assert json.loads(journal.read_text(encoding='utf-8'))['acked'] is True
+
+
+def test_pi_resume_requires_same_run_and_a_new_request_before_consuming(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server='ws://example/ws/worker', token='fake',
+                                                    repo=tmp_path, worktrees=tmp_path / 'worktrees',
+                                                    unity='fake-unity', pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = 'a' * 40
+        path = worker.worktrees / 'pi-task-1'
+        path.mkdir(parents=True, exist_ok=True)
+        (path / '.git').write_text('gitdir: test', encoding='utf-8')
+        checkpoint = {
+            'phase': 'pi_question', 'task_id': 1, 'run_id': run_id, 'request_id': prior_request_id,
+            'branch_name': 'Agent-Orchestrator/task-1', 'repo': 'owner/unity',
+            'ref': 'refs/heads/Agent-Orchestrator/task-1', 'base': base, 'head': base,
+            'worktree': str(path), 'prior_run': None,
+            'lease': {'branch_exists': True, 'base': base}, 'fingerprint': {'marker': 'fp'},
+        }
+        _write_pi_checkpoint(worker, run_id, status='pi_question', checkpoint=checkpoint)
+        journal = worker.worktrees / '.pi-runs' / f'{run_id}.json'
+        before = journal.read_text(encoding='utf-8')
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'fp'})
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.execute = AsyncMock()
+        launches = []
+
+        async def fake_pi(*args, **kwargs):
+            launches.append(args)
+            raise AssertionError('Pi must not start')
+
+        monkeypatch.setattr(module, 'run_pi', fake_pi)
+
+        def resume_message(**overrides):
+            message = dict(type='PI_UNITY_ASSIGN', version=1, task_id=1, run_id=run_id,
+                           request_id=uuid4().hex, branch_name='Agent-Orchestrator/task-1',
+                           approved_plan='plan\n\n# Accepted answers\nQ: Which asset?\nA: Use the cabin.',
+                           review_notes='', accept=['question', 'progress'],
+                           prior_run=run_id, prior_request_id=prior_request_id,
+                           guard=dict(repo='owner/unity', base=base, branch_exists=True))
+            message.update(overrides)
+            return message
+
+        for message in (resume_message(prior_run=uuid4().hex),
+                        resume_message(request_id=prior_request_id)):
+            worker.send = AsyncMock()
+            await worker.assign_pi_resume(message)
+            result = worker.send.call_args.args[0]
+            assert result['type'] == 'PI_UNITY_RESULT'
+            assert result['status'] == 'failed'
+            assert result['error'] == 'Pi Unity resume preflight failed'
+            # The legitimate checkpoint stays consumable and nothing is launched.
+            assert journal.read_text(encoding='utf-8') == before
+
+        assert launches == []
+        worker.prepare_pi_worktree.assert_not_awaited()
+        worker.execute.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_pi_worktree_snapshot_includes_index_mode_blob_stage(tmp_path):
+    worker = make_worker(tmp_path)
+    path = tmp_path / 'wt'
+    path.mkdir()
+
+    def git(*args, stdin=None):
+        return subprocess.run(['git', *args], cwd=path, input=stdin, text=True, capture_output=True,
+                              check=True).stdout.strip()
+
+    git('init', '-b', 'main')
+    (path / 'Tracked.cs').write_text('base\n', encoding='utf-8')
+    git('add', 'Tracked.cs')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'base')
+    (path / 'Tracked.cs').write_text('staged\n', encoding='utf-8')
+    git('add', 'Tracked.cs')
+    (path / 'Tracked.cs').write_text('worktree\n', encoding='utf-8')
+    staged_once = asyncio.run(worker.pi_worktree_snapshot(path))
+    assert staged_once['status'] == 'MM Tracked.cs\n'
+    assert staged_once['index'] == module.pi_index_digest(git('ls-files', '--stage', '-z'))
+
+    # Restage a different blob while the worktree keeps the same bytes: the
+    # porcelain status string and every content hash stay identical.
+    blob = git('hash-object', '-w', '--stdin', stdin='restaged\n')
+    git('update-index', '--cacheinfo', f'100644,{blob},Tracked.cs')
+    restaged = asyncio.run(worker.pi_worktree_snapshot(path))
+    assert restaged['status'] == staged_once['status']
+    assert restaged['staged'] == staged_once['staged']
+    assert restaged['tracked'] == staged_once['tracked']
+    assert restaged['untracked'] == staged_once['untracked']
+    assert restaged['index'] != staged_once['index']
+
+    # A mode-only index change is visible too.
+    git('update-index', '--chmod=+x', 'Tracked.cs')
+    remoded = asyncio.run(worker.pi_worktree_snapshot(path))
+    assert remoded['index'] not in (staged_once['index'], restaged['index'])
+    assert module.pi_index_digest('') == hashlib.sha256(b'').hexdigest()
+
+    # Newly staged paths stay unauthorised for the commit itself.
+    (path / 'New.cs').write_text('new\n', encoding='utf-8')
+    git('add', 'New.cs')
+    assert module.pi_path_violation('A', 'New.cs') == 'not tracked at the base commit'
+
+
+def test_pi_question_contract_separates_summary_from_invalid_payload():
+    assert module.pi_question_contract('{"questions":["Which asset?"]}')
+    assert module.pi_question_contract('{"questions":[]}')
+    assert module.pi_question_contract(json.dumps({'questions': ['x' * 2001]}))
+    assert module.pi_question_contract('{"questions":["a"],"extra":1}')
+    assert not module.pi_question_contract('implemented')
+    assert not module.pi_question_contract('{"summary":"done"}')
+    assert not module.pi_question_contract('{"questions":["a"]} trailing')
+    assert not module.pi_question_contract('not json')
+
+
+def test_pi_assign_invalid_question_payload_fails_before_unity(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server='ws://example/ws/worker', token='fake',
+                                                    repo=tmp_path, worktrees=tmp_path / 'worktrees',
+                                                    unity='fake-unity', pi_config=module.PiConfig()))
+        path = tmp_path / 'checkout'
+        path.mkdir()
+        worker.prepare_pi_worktree = AsyncMock(return_value=(path, 'a' * 40))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'fp'})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ''))
+
+        async def checked(argv, cwd):
+            return ''
+
+        worker.checked = checked
+        run_id = uuid4().hex
+
+        async def fake_pi(*args, **kwargs):
+            return PiResult('started', '{"questions":[]}', 'stop', None, ())
+
+        monkeypatch.setattr(module, 'run_pi', fake_pi)
+        request = dict(type='PI_UNITY_ASSIGN', version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name='Agent-Orchestrator/task-1',
+                       approved_plan='approved plan body', review_notes='',
+                       accept=['question', 'progress'],
+                       guard=dict(repo='owner/unity', base='a' * 40, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert not any(item['type'] == 'PI_UNITY_QUESTION' for item in messages)
+        result = messages[-1]
+        assert result['type'] == 'PI_UNITY_RESULT'
+        assert result['status'] == 'failed'
+        assert result['reason'] == 'unknown'
+        worker.execute.assert_not_awaited()
+        worker.commit_pi_worktree.assert_not_awaited()
+        journal = json.loads((worker.worktrees / '.pi-runs' / f'{run_id}.json').read_text(encoding='utf-8'))
+        assert journal['status'] == 'failed'
+
+    asyncio.run(scenario())
+
+
+def test_pi_resume_invalid_question_payload_fails_before_unity(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server='ws://example/ws/worker', token='fake',
+                                                    repo=tmp_path, worktrees=tmp_path / 'worktrees',
+                                                    unity='fake-unity', pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = 'a' * 40
+        path = worker.worktrees / 'pi-task-1'
+        path.mkdir(parents=True, exist_ok=True)
+        (path / '.git').write_text('gitdir: test', encoding='utf-8')
+        checkpoint = {
+            'phase': 'pi_question', 'task_id': 1, 'run_id': run_id, 'request_id': prior_request_id,
+            'branch_name': 'Agent-Orchestrator/task-1', 'repo': 'owner/unity',
+            'ref': 'refs/heads/Agent-Orchestrator/task-1', 'base': base, 'head': base,
+            'worktree': str(path), 'prior_run': None,
+            'lease': {'branch_exists': True, 'base': base}, 'fingerprint': {'marker': 'fp'},
+        }
+        _write_pi_checkpoint(worker, run_id, status='pi_question', checkpoint=checkpoint)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={'marker': 'fp'})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ''))
+
+        async def checked(argv, cwd):
+            return ''
+
+        worker.checked = checked
+
+        async def fake_pi(*args, **kwargs):
+            return PiResult('started', json.dumps({'questions': ['x' * 2001]}), 'stop', None, ())
+
+        monkeypatch.setattr(module, 'run_pi', fake_pi)
+        request = dict(type='PI_UNITY_ASSIGN', version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name='Agent-Orchestrator/task-1',
+                       approved_plan='plan\n\n# Accepted answers\nQ: Which asset?\nA: Use the cabin.',
+                       review_notes='', accept=['question', 'progress'],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo='owner/unity', base=base, branch_exists=True))
+        await worker.assign_pi_resume(request)
+        result = worker.send.call_args.args[0]
+        assert result['type'] == 'PI_UNITY_RESULT'
+        assert result['status'] == 'failed'
+        assert result['error'] == 'Pi Unity phase failed: pi'
+        worker.execute.assert_not_awaited()
+        worker.commit_pi_worktree.assert_not_awaited()
+        journal = json.loads((worker.worktrees / '.pi-runs' / f'{run_id}.json').read_text(encoding='utf-8'))
+        assert journal['status'] == 'failed'
+
+    asyncio.run(scenario())

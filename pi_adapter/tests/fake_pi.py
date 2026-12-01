@@ -43,7 +43,8 @@ def status_v2(payload):
 
 request = recv()
 if request.get("type") == "get_state":
-    reply(request, sessionId="11111111-1111-4111-8111-111111111111", sessionFile="session.jsonl")
+    reply(request, sessionId="11111111-1111-4111-8111-111111111111", sessionFile="session.jsonl",
+          messageCount=0, model={"id": "fake/model", "name": "Fake Model"}, thinkingLevel="medium")
     request = recv()
 assert request == {"id": "prompt", "type": "prompt", "message": "Line 1\nЮнити \u2028 Line 2"}
 if mode == "exit":
@@ -62,6 +63,25 @@ if mode == "shutdown":
     time.sleep(60)
 if mode == "handled":
     reply(request, disposition="handled")
+elif mode == "root":
+    emit(type="message_start", message={"role": "assistant", "model": "fake/model",
+                                        "thinkingLevel": "medium", "timestamp": 111})
+    emit(type="message_update", usage={"input": 10, "output": 2, "cacheRead": 3, "cacheWrite": 1, "totalTokens": 16})
+    emit(type="message_update", usage={"input": 10, "output": 2, "cacheRead": 3, "cacheWrite": 1, "totalTokens": 16})
+    emit(type="message_update", usage={"input": 30, "output": 5, "cacheRead": 4, "cacheWrite": 3, "totalTokens": 42})
+    emit(type="message_end", message={"role": "assistant", "model": "fake/model", "thinkingLevel": "medium",
+                                      "timestamp": 1733234401000,
+                                      "usage": {"input": 30, "output": 5, "cacheRead": 4, "cacheWrite": 3, "totalTokens": 42}})
+    emit(type="agent_settled", aborted=False)
+    reply(request, disposition="started")
+    messages = recv()
+    assert messages == {"type": "get_messages", "id": "messages"}
+    reply(messages, messages=[
+        {"role": "assistant", "stopReason": "stop", "model": "fake/model", "thinkingLevel": "medium",
+         "timestamp": 1733234401000,
+         "usage": {"input": 30, "output": 5, "cacheRead": 4, "cacheWrite": 3, "totalTokens": 42},
+         "content": [{"type": "text", "text": "Готово!"}]},
+    ])
 elif mode == "metrics":
     status([])
     status([{"id": "a", "type": "scout"}])
@@ -94,7 +114,10 @@ elif mode == "metrics":
     messages = recv()
     assert messages == {"type": "get_messages", "id": "messages"}
     reply(messages, messages=[
-        {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Готово\u2028!"}]},
+        {"role": "assistant", "stopReason": "stop", "model": "fake/model", "thinkingLevel": "medium",
+         "timestamp": 1733234401000,
+         "usage": {"input": 30, "output": 5, "cacheRead": 4, "cacheWrite": 3, "totalTokens": 42},
+         "content": [{"type": "text", "text": "Готово\u2028!"}]},
     ])
 else:
     if mode == "ok":
@@ -114,6 +137,8 @@ else:
         {"role": "assistant", "stopReason": "error", "errorMessage": "previous retry", "content": []},
         {"role": "assistant", "stopReason": "error" if mode == "provider" else "stop",
          "errorMessage": "provider failure" if mode == "provider" else None,
+         "model": "fake/model", "thinkingLevel": "medium", "timestamp": 1733234401000,
+         "usage": {"input": 30, "output": 5, "cacheRead": 4, "cacheWrite": 3, "totalTokens": 42},
          "content": [{"type": "thinking", "thinking": "omit"}, {"type": "text", "text": "Готово\u2028"},
                      {"type": "text", "text": "!"}]},
         {"role": "toolResult", "content": []},

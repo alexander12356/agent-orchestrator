@@ -7,7 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.config import settings
 from app.main import dispatcher
-from app.pi_worker_protocol import ASSIGN, RESULT, ROSTER, SUBPROTOCOL, correlation
+from app.pi_worker_protocol import ACK, ASSIGN, PROGRESS, QUESTION, RESULT, ROSTER, SUBPROTOCOL, correlation
 from app.pi_worker_transport import PiWorkerTransport, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 from app.worker_hub import hub
 
@@ -56,7 +56,7 @@ def test_roster_disconnect_and_no_redispatch():
         socket = AsyncMock()
         assert transport.attach(socket)
         call = args()
-        task = asyncio.create_task(transport.run(**call))
+        task = asyncio.create_task(transport.run(**call, timeout=0.05))
         await asyncio.sleep(0)
         ids = correlation(socket.send_json.call_args.args[0])
         roster = [{"id": "agent", "type": "worker", "parent_id": None}]
@@ -68,10 +68,32 @@ def test_roster_disconnect_and_no_redispatch():
         with pytest.raises(PiWorkerUncertain):
             await task
         assert not transport.active_agents
-        assert transport.attach(AsyncMock())
+        # A disconnect alone must not release the reserved slot.
+        assert transport.pending is not None
+        assert not transport.attach(AsyncMock())
         with pytest.raises(PiWorkerUncertain):
             await transport.run(**call)
         socket.send_json.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_immediately_fails_run_and_keeps_reserve():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call, timeout=5))
+        await asyncio.sleep(0)
+        transport.detach(socket)
+        with pytest.raises(PiWorkerUncertain):
+            await asyncio.wait_for(task, 0.1)
+        # The disconnect wakes the waiter without proving the Worker stopped,
+        # so the slot stays reserved until the operator reconciles the run.
+        assert transport.pending is not None
+        assert transport.release(call["run_id"]) is True
+        assert transport.pending is None
 
     asyncio.run(scenario())
 
@@ -105,6 +127,67 @@ def test_roster_subagents_are_additive_and_old_worker_keeps_working():
         # Terminal clears the live roster but retains metrics for the backend projection.
         assert call["run_id"] not in transport.active_agents
         assert transport.subagents[call["run_id"]] == subagents
+
+    asyncio.run(scenario())
+
+
+def test_roster_root_is_optional_validated_and_old_worker_keeps_working():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        root = {"status": "completed", "model": "fake/model", "thinking": "low",
+                "usage": {"input": 30, "output": 5, "cache_read": 4, "cache_write": 3,
+                          "total_tokens": 42, "source": "terminal"}}
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": [], "subagents": [], "root": root})
+        assert transport.roots[call["run_id"]] == root
+        # An older worker omits root and must not clear the stored root.
+        transport.receive(socket, {**ids, "type": ROSTER,
+                                   "active_agents": [{"id": "old", "type": "worker"}]})
+        assert transport.roots[call["run_id"]] == root
+        # A malformed root must not partially update the projection.
+        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": [],
+                                   "root": {"status": "bogus"}})
+        assert transport.roots[call["run_id"]] == root
+        transport.receive(socket, {**ids, "type": RESULT, "status": "completed", "sha": "a" * 40,
+                                   "summary": "done", "unity": "ok"})
+        await task
+        assert call["run_id"] not in transport.active_agents
+        assert transport.roots[call["run_id"]] == root
+
+    asyncio.run(scenario())
+
+
+def test_result_reason_is_validated_and_old_worker_keeps_working():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        # An invalid reason must not resolve the pending assignment.
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed",
+                                   "error": "Unity failed", "reason": "duration"})
+        assert not task.done() and transport.pending is not None
+        # An old worker that omits reason is still accepted.
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        result = await task
+        assert result == {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"}
+
+        # A sanitized reason is passed through on the wire.
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[-1])
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed",
+                                   "error": "Unity failed", "reason": "timeout"})
+        assert (await task)["reason"] == "timeout"
 
     asyncio.run(scenario())
 
@@ -149,3 +232,297 @@ def test_health_reports_legacy_and_guarded_pi_independently(client):
                                   headers={**headers, "X-Pi-Worker-Guard": "1"}):
         check(False, True)
     check(False, False)
+
+
+def test_capability_negotiation_adds_accept_and_fails_closed_on_malformed_header():
+    transport = PiWorkerTransport()
+    socket = AsyncMock()
+    assert transport.attach(socket, capabilities="question,progress")
+    assert transport.capabilities == frozenset({"question", "progress"})
+
+    async def scenario():
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        request = socket.send_json.call_args.args[0]
+        assert request["accept"] == ["progress", "question"]
+        ids = correlation(request)
+        transport.receive(socket, {**ids, "type": RESULT, "status": "completed",
+                                   "sha": "a" * 40, "summary": "done", "unity": "ok"})
+        await task
+
+    asyncio.run(scenario())
+
+    malformed = PiWorkerTransport()
+    assert not malformed.attach(AsyncMock(), capabilities="question,")
+    assert not malformed.attach(AsyncMock(), capabilities="question,,progress")
+    padded = PiWorkerTransport()
+    assert padded.attach(AsyncMock(), capabilities=" question ")
+    assert padded.capabilities == frozenset({"question"})
+
+
+def test_question_is_terminal_gated_and_blocks_redispatch():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        link = f"https://github.com/owner/unity/tree/{call['branch_name']}"
+        transport.receive(socket, {**ids, "type": QUESTION,
+                                   "questions": ["  Which asset?  "], "link": link})
+        outcome = await task
+        assert outcome["type"] == QUESTION
+        assert outcome["status"] == "question"
+        assert outcome["questions"] == ["Which asset?"]
+        assert outcome["link"] == link
+        assert transport.pending is None
+        assert call["run_id"] not in transport.active_agents
+        # The settled run ID must never be re-dispatched automatically.
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**call)
+        # A duplicate terminal message is ignored after settlement.
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Again?"]})
+        assert transport.pending is None
+
+    asyncio.run(scenario())
+
+
+def test_question_requires_capability_and_validates_safe_fields():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        # No capability: a QUESTION is ignored and must not settle the run.
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Q?"]})
+        assert not task.done() and transport.pending is not None
+        # Invalid link/path/diff is rejected.
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Q?"],
+                                   "link": r"C:\worktrees\task-1"})
+        assert not task.done()
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+
+    asyncio.run(scenario())
+
+    async def capable_scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Q?"],
+                                   "link": r"C:\worktrees\task-1"})
+        assert not task.done()
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": []})
+        assert not task.done()
+        transport.receive(socket, {**ids, "type": QUESTION,
+                                   "questions": ["x" * 2001]})
+        assert not task.done()
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+
+    asyncio.run(capable_scenario())
+
+
+def test_durable_callback_runs_before_ack_and_release():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+        events = []
+
+        async def durable(message, ids):
+            events.append("durable")
+            assert transport.pending is not None
+
+        task = asyncio.create_task(transport.run(**call, durable=durable))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Which asset?"]})
+        await task
+        assert events == ["durable"]
+        sent = [call.args[0] for call in socket.send_json.call_args_list]
+        assert sent[0]["type"] == ASSIGN
+        assert sent[1] == {**ids, "type": ACK}
+        assert transport.pending is None
+
+    asyncio.run(scenario())
+
+
+def test_durable_failure_keeps_slot_reserved_and_never_acks():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+
+        async def durable(message, ids):
+            raise ValueError("storage unavailable")
+
+        task = asyncio.create_task(transport.run(**call, durable=durable))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Which asset?"]})
+        with pytest.raises(ValueError, match="storage unavailable"):
+            await task
+        assert transport.pending is not None
+        sent = [call.args[0] for call in socket.send_json.call_args_list]
+        assert [item["type"] for item in sent] == [ASSIGN]
+        transport.detach(socket)
+        await asyncio.sleep(0)
+        # A disconnect alone must not clear a slot whose terminal was not durable.
+        assert transport.pending is not None
+        assert transport.release(call["run_id"]) is True
+        assert transport.pending is None
+
+    asyncio.run(scenario())
+
+
+def test_resume_requires_prior_run_and_sends_prior_checkpoint():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+        first = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        first_ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**first_ids, "type": QUESTION, "questions": ["Which asset?"]})
+        await first
+
+        # A replay without a validated prior checkpoint must never dispatch again.
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**call)
+
+        resumed = asyncio.create_task(transport.run(
+            **call, prior_run=call["run_id"], prior_request_id=first_ids["request_id"]))
+        await asyncio.sleep(0)
+        request = socket.send_json.call_args_list[-1].args[0]
+        assert request["prior_run"] == call["run_id"]
+        assert request["prior_request_id"] == first_ids["request_id"]
+        transport.receive(socket, {**correlation(request), "type": RESULT,
+                                   "status": "completed", "sha": "a" * 40,
+                                   "summary": "done", "unity": "ok"})
+        await resumed
+
+    asyncio.run(scenario())
+
+
+def test_progress_is_validated_stored_and_cleared_on_terminal():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="progress")
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": PROGRESS, "phase": "pi", "message": "working"})
+        assert transport.progress[call["run_id"]] == {"phase": "pi", "message": "working"}
+        # Invalid phase and overlong message are rejected without clobbering state.
+        transport.receive(socket, {**ids, "type": PROGRESS, "phase": "unknown"})
+        transport.receive(socket, {**ids, "type": PROGRESS, "phase": "pi", "message": "x" * 2001})
+        assert transport.progress[call["run_id"]] == {"phase": "pi", "message": "working"}
+        transport.receive(socket, {**ids, "type": RESULT, "status": "completed", "sha": "a" * 40,
+                                   "summary": "done", "unity": "ok"})
+        await task
+        assert call["run_id"] not in transport.progress
+
+    asyncio.run(scenario())
+
+
+def test_reserve_runs_before_send_and_failure_never_sends():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        seen = []
+
+        async def reserve(request):
+            assert socket.send_json.call_count == 0
+            seen.append(request)
+
+        task = asyncio.create_task(transport.run(**call, reserve=reserve))
+        await asyncio.sleep(0)
+        request = socket.send_json.call_args.args[0]
+        ids = correlation(request)
+        assert seen == [request]
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+
+    asyncio.run(scenario())
+
+    async def failure_scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+
+        async def reserve(request):
+            raise PiWorkerUncertain("already reserved")
+
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**args(), reserve=reserve)
+        socket.send_json.assert_not_awaited()
+        assert transport.pending is None
+
+    asyncio.run(failure_scenario())
+
+
+def test_release_only_clears_abandoned_slot():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call, timeout=0.05))
+        await asyncio.sleep(0)
+        assert transport.pending is not None
+        assert not transport.release(call["run_id"])
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+        assert transport.pending is None
+        assert not transport.release(call["run_id"])
+
+    asyncio.run(scenario())
+
+
+def test_durable_ack_failure_still_releases_after_terminal():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+        events = []
+
+        async def durable(message, ids):
+            events.append("durable")
+
+        task = asyncio.create_task(transport.run(**call, durable=durable))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+
+        async def send_json(message):
+            if message.get("type") == ACK:
+                raise OSError("disconnected")
+
+        socket.send_json.side_effect = send_json
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Which asset?"]})
+        result = await task
+        assert result["type"] == QUESTION
+        assert events == ["durable"]
+        assert transport.pending is None
+        assert any(call.args[0].get("type") == ACK for call in socket.send_json.call_args_list)
+
+    asyncio.run(scenario())

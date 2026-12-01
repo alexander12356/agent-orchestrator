@@ -172,7 +172,7 @@ it('renders Pi v2 subagent history with status, model and metrics', () => {
     id: 10, title: 'Pi v2 metrics', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
     description: '', branch_name: 'Agent-Orchestrator/task-10', merged_to_main: false,
     stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
-    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], subagents: [
+    pi: { phase: 'plan', route_version: 2, server_agents: [{ id: 'srv-2', type: 'scout' }], worker_agents: [], subagents: [
       { id: 'srv-1', type: 'planner', status: 'completed', model: 'fake/model', thinking: 'high',
         source: 'server', run_id: 'run-1', child_id: 'srv-1',
         usage: { input: 10, output: 2, cache_read: 3, cache_write: 1, total_tokens: 16, source: 'terminal' } },
@@ -199,7 +199,7 @@ it('keeps one stable card per Pi v2 role and animates only the running role', ()
     id: 11, title: 'Pi v2 stable tree', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
     description: '', branch_name: 'Agent-Orchestrator/task-11', merged_to_main: false,
     stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
-    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], subagents: [
+    pi: { phase: 'plan', route_version: 2, server_agents: [{ id: 'p2', type: 'planner' }], worker_agents: [], subagents: [
       { id: 'p1', type: 'planner', status: 'completed', source: 'server', run_id: 'run-1',
         usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, total_tokens: 2 } },
       { id: 'p2', type: 'planner', status: 'running', source: 'server', run_id: 'run-2',
@@ -230,7 +230,8 @@ it('filters Pi v2 telemetry by source while keeping one card per role', () => {
         usage: { input: 4, output: 1, cache_read: 0, cache_write: 0, total_tokens: 5 } },
     ] },
   };
-  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
 
   const planner = screen.getByRole('treeitem', { name: 'Planner' });
   const worker = screen.getByRole('treeitem', { name: 'Worker' });
@@ -238,8 +239,152 @@ it('filters Pi v2 telemetry by source while keeping one card per role', () => {
   expect(within(worker).getByText('Ожидает')).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
-  expect(within(planner).getByText('Ожидает')).toBeInTheDocument();
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, phase: 'submitted', worker_agents: [{ id: 'wk', type: 'worker' }] } }}/>);
+  expect(within(screen.getByRole('treeitem', { name: 'Planner' })).getByText('Ожидает')).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Worker' })).getByText('Выполняется')).toBeInTheDocument();
+});
+
+it('renders Pi v2 root own status, model, thinking and tokens', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 13, title: 'Pi v2 root', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-13', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], roots: [
+      { status: 'completed', model: 'fake/model', thinking: 'high', source: 'server', run_id: 'root-run',
+        usage: { input: 30, output: 5, cache_read: 4, cache_write: 3, total_tokens: 42, source: 'terminal' } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const root = screen.getByRole('treeitem', { name: 'Оркестратор' });
+  expect(within(root).getByText('Завершён')).toBeInTheDocument();
+  expect(within(root).getByText('Модель: fake/model · high')).toBeInTheDocument();
+  expect(within(root).getByText(/42 tok · Вход 30 · Выход 5 · Кэш 4\/3/)).toBeInTheDocument();
+});
+
+it('animates only the running root of the active lifecycle and keeps history static', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 14, title: 'Pi v2 root running', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-14', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], roots: [
+      { status: 'running', model: 'fake/model', thinking: 'medium', source: 'server', run_id: 'root-run',
+        usage: { input: 10, output: 2, cache_read: 3, cache_write: 1, total_tokens: 16, source: 'messages' } },
+    ] },
+  };
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+
+  const running = screen.getByRole('treeitem', { name: 'Оркестратор' });
+  expect(running.querySelector('.motion-safe\\:animate-spin')).toBeInTheDocument();
+  expect(running.querySelector('.motion-safe\\:animate-ping')).toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, phase: 'operator' } }}/>);
+  const settled = screen.getByRole('treeitem', { name: 'Оркестратор' });
+  expect(settled.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+  expect(settled.querySelector('.motion-safe\\:animate-ping')).not.toBeInTheDocument();
+  expect(within(settled).getByText('Статус не подтверждён')).toBeInTheDocument();
+});
+
+it('filters Pi v2 root history by source', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 15, title: 'Pi v2 root source', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-15', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], roots: [
+      { status: 'completed', model: 'server/model', source: 'server', run_id: 'root-srv',
+        usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, total_tokens: 2, source: 'terminal' } },
+      { status: 'failed', model: 'worker/model', source: 'worker', run_id: 'root-wk',
+        usage: { input: 2, output: 1, cache_read: 0, cache_write: 0, total_tokens: 3, source: 'terminal' } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const history = screen.getByRole('list');
+  expect(within(history).getByText('Оркестратор')).toBeInTheDocument();
+  expect(within(history).getByText(/root-srv/)).toBeInTheDocument();
+  expect(within(history).queryByText(/root-wk/)).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  expect(within(screen.getByRole('list')).getByText(/root-wk/)).toBeInTheDocument();
+  expect(within(screen.getByRole('list')).queryByText(/root-srv/)).not.toBeInTheDocument();
+});
+
+it('does not animate a persisted running subagent when the task is held by the operator', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const runId = '66d8368c4c3a4a1f9a2e5c7d8b9e0f12';
+  const task: Task = {
+    id: 82, title: 'Pi v2 operator', status: 'needs_human', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-82', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'operator', route_version: 2, run_id: runId, server_agents: [], worker_agents: [], subagents: [
+      { id: 'sc-1', type: 'scout', status: 'running', source: 'server', run_id: 'server-run',
+        usage: { input: 2, output: 1, cache_read: 0, cache_write: 0, total_tokens: 3 } },
+      { id: 'wk-1', type: 'worker', status: 'running', source: 'worker', run_id: runId, model: 'fake/model', thinking: 'high',
+        usage: { input: 7, output: 3, cache_read: 1, cache_write: 0, total_tokens: 11, source: 'messages' } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const scout = screen.getByRole('treeitem', { name: 'Scout' });
+  expect(within(scout).getByText('Статус не подтверждён')).toBeInTheDocument();
+  expect(scout.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+  expect(scout.querySelector('.motion-safe\\:animate-ping')).not.toBeInTheDocument();
+  expect(within(scout).getByText(/3 tok · Вход 2 · Выход 1 · Кэш 0\/0/)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  const worker = screen.getByRole('treeitem', { name: 'Worker' });
+  expect(within(worker).getByText('Статус не подтверждён')).toBeInTheDocument();
+  expect(worker.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+  expect(worker.querySelector('.motion-safe\\:animate-ping')).not.toBeInTheDocument();
+  expect(within(worker).getByText('Модель: fake/model · high')).toBeInTheDocument();
+  expect(within(worker).getByText(/≥ 11 tok · Вход 7 · Выход 3 · Кэш 1\/0/)).toBeInTheDocument();
+
+  const history = screen.getByRole('list');
+  expect(within(history).queryByText('Выполняется')).not.toBeInTheDocument();
+  expect(within(history).getByText('Статус не подтверждён')).toBeInTheDocument();
+  expect(within(history).getByText(/11 tok · Вход 7 · Выход 3/)).toBeInTheDocument();
+});
+
+it('animates a role only for a live roster entry of the current attempt', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const runId = 'live-run';
+  const task: Task = {
+    id: 16, title: 'Pi v2 live', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-16', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'submitted', route_version: 2, run_id: runId, server_agents: [], worker_agents: [{ id: 'wk-1', type: 'worker' }], subagents: [
+      { id: 'wk-1', type: 'worker', status: 'running', source: 'worker', run_id: runId, model: 'fake/model', thinking: 'medium',
+        usage: { input: 4, output: 1, cache_read: 0, cache_write: 0, total_tokens: 5, source: 'messages' } },
+      { id: 'wk-0', type: 'worker', status: 'running', source: 'worker', run_id: 'stale-run',
+        usage: { input: 9, output: 4, cache_read: 0, cache_write: 0, total_tokens: 13, source: 'terminal' } },
+    ] },
+  };
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+
+  const worker = screen.getByRole('treeitem', { name: 'Worker' });
   expect(within(worker).getByText('Выполняется')).toBeInTheDocument();
+  expect(worker.querySelector('.motion-safe\\:animate-spin')).toBeInTheDocument();
+  expect(worker.querySelector('.motion-safe\\:animate-ping')).toBeInTheDocument();
+  expect(within(worker).getByText(/Запусков:\s*2/)).toBeInTheDocument();
+  expect(within(worker).getByText(/18 tok · Вход 13 · Выход 5 · Кэш 0\/0/)).toBeInTheDocument();
+  expect(within(screen.getByRole('list')).getAllByText('Выполняется')).toHaveLength(1);
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, worker_agents: [{ id: 'wk-0', type: 'worker' }] } }}/>);
+  const staleOnly = screen.getByRole('treeitem', { name: 'Worker' });
+  expect(staleOnly.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+  expect(staleOnly.querySelector('.motion-safe\\:animate-ping')).not.toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, worker_agents: [] } }}/>);
+  const offline = screen.getByRole('treeitem', { name: 'Worker' });
+  expect(within(offline).getByText('Статус не подтверждён')).toBeInTheDocument();
+  expect(offline.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+  expect(offline.querySelector('.motion-safe\\:animate-ping')).not.toBeInTheDocument();
 });
 
 it('scopes Pi v2 child identity by source and keeps orphans visible', () => {

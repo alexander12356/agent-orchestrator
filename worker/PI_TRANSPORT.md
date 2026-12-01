@@ -46,3 +46,30 @@ backend, один Pi-совместимый сокет и одну активн�
 `GET /api/health`: `worker_online` по-прежнему означает подключение legacy;
 `pi_worker_online` означает отдельное подключение Pi с capability Guard,
 требуемой маршрутом. Online означает подключение, а не свободу слота.
+
+## Additive v2 capabilities (question/progress)
+
+Новый Pi Worker передаёт заголовок `X-Pi-Worker-Capabilities: question,progress`.
+Сервер принимает только корректные токены, игнорирует неизвестные и не
+включает возможности для legacy v1 Worker. Если Worker объявил capability,
+сервер добавляет в `PI_UNITY_ASSIGN` поле `accept` с включёнными токенами;
+без него Worker не шлёт `PI_UNITY_QUESTION`/`PI_UNITY_PROGRESS`.
+
+`PI_UNITY_PROGRESS` — нефинальное структурированное событие `{phase, message?}`
+(фаза из фиксированного набора, сообщение ограничено длиной).
+`PI_UNITY_QUESTION` — финальный ответ Unity Pi с блокирующим вопросом: те же
+identity-поля (`version`, `run_id`, `request_id`, `task_id`), ограниченный список
+`questions` и опциональная безопасная ссылка `link` (github.com tree URL, без
+локального пути, diff или секрета). После него Unity/commit/push не выполняются;
+Worker сохраняет локальный checkpoint `pi_question` и ждёт `PI_UNITY_ACK`.
+Сервер в v2-маршруте сначала durable-сохраняет терминальный ответ, затем
+подтверждает его ACK и только после этого освобождает слот. ACK не шлётся
+старым v1 Worker без durable-обратного вызова.
+
+После ответа в YouGile сервер публикует только сами вопросы, строит/сохраняет
+immutable approved-bundle ревизию и ставит ту же задачу на validated wire resume:
+`PI_UNITY_ASSIGN` содержит `prior_run` и `prior_request_id`. Worker продолжает
+тот же `run_id`, проверяя локальный `pi_question` checkpoint (task/repo/ref/base/
+HEAD/worktree fingerprint/lease) и не создаёт worktree заново. Mismatch, второй
+блокирующий вопрос или неизвестный исход останавливают задачу на операторе без
+повторного dispatch с нуля.
