@@ -177,7 +177,15 @@ install -d -m 0755 /usr/local/libexec/orchestrator-pi
 install -m 0700 scripts/orchestrator-pi-launcher /usr/local/libexec/orchestrator-pi/launch
 install -m 0644 pi_adapter/{subagent_status,unity_tool}.ts /usr/local/libexec/orchestrator-pi/
 ln -sfn /var/lib/orchestrator-pi/runtime/node_modules /usr/local/libexec/orchestrator-pi/node_modules
+bash scripts/install-pi-agent-profiles.sh
 ```
+
+`install-pi-agent-profiles.sh` кладёт опубликованные роли из `.pi/agents/` в
+`/var/lib/orchestrator-pi/.pi/agent/agents/`, чтобы Pi v2 запускал custom-роли
+scout/planner/architect/auditor/reviewer/worker вместо встроенных Explore/Plan.
+Он перезаписывает только одноимённые профили и не трогает auth/settings/secrets.
+Модели DeepSeek (`scout`, `worker`) требуют настроенного `~/.dsh/.env` у
+runtime-пользователя; при его отсутствии эти роли не запустятся, ключи не копируются.
 
 В staging задайте `ORCHESTRATOR_PI_COMMAND=["/usr/local/libexec/orchestrator-pi/launch"]`
 и оставьте `ORCHESTRATOR_PI_ENABLED=false`. Из того же checkout запустите
