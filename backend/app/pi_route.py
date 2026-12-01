@@ -972,6 +972,11 @@ class PiWorkflow:
         only while the structured state and the old plan signature still hold
         and no question/resume checkpoint is attached. A partially signed,
         already signed or drifted checkpoint is never re-signed; v1 is skipped.
+        A closed YouGile Q&A leaves its message id behind as a historical
+        ``question_id`` marker, which alone must not block the retry: it is
+        accepted and preserved only together with the accepted answers that
+        prove the question was answered and reconciled, and only while no
+        active question/resume marker is attached.
         """
         if route_version(state) < 2:
             return False
@@ -979,8 +984,10 @@ class PiWorkflow:
             return False
         if any(state.get(key) for key in (
                 "worker_questions", "worker_question_link", "worker_resume", "publish_started",
-                "question_id", "question_approved_bundle", "question_bundle_revision",
+                "question_approved_bundle", "question_bundle_revision",
                 "question_contract_digest")):
+            return False
+        if state.get("question_id") is not None and not cls.accepted_answers(state.get("answers")):
             return False
         if not cls.valid_v2_plan({key: state.get(key) for key in ("sdd", "plan", "criteria", "checks")}):
             return False

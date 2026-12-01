@@ -1575,6 +1575,9 @@ def legacy_v2_retry_state(run_id="1" * 32):
     {"approved_bundle": "0" * 64, "bundle_revision": 1},
     {"criteria": []},
     {"route_version": 1},
+    {"question_id": 4242},
+    {"question_id": 4242, "answers": [{"questions": ["Which asset?"], "answer": "Use X"}],
+     "worker_resume": True},
 ])
 def test_legacy_bundle_upgrade_refuses_incomplete_or_tampered_checkpoints(mutation):
     workflow = pi_route.pi_workflow
@@ -1605,6 +1608,45 @@ def test_legacy_retry_binds_missing_approval_anchor_before_dispatch(client, harn
         row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
     assert row["phase"] == "dispatch"
     saved = json.loads(row["state"])
+    assert saved["bundle_revision"] == 1
+    assert saved["approved_bundle"] == pi_route.pi_workflow.bundle_digest(saved)
+
+
+def legacy_v2_closed_question_retry_state(run_id="1" * 32):
+    """Legacy v2 retry checkpoint that keeps the marker of a closed YouGile Q&A."""
+    return {**legacy_v2_retry_state(run_id), "issue": "issue-a", "questions": ["Which asset?"],
+            "question_id": 4242, "resume": "resolve_question",
+            "answers": [{"questions": ["Which asset?"], "answer": "Use X"}]}
+
+
+def test_legacy_bundle_upgrade_accepts_closed_question_marker():
+    workflow = pi_route.pi_workflow
+    state = legacy_v2_closed_question_retry_state()
+    assert workflow.upgrade_legacy_bundle(state) is True
+    assert state["question_id"] == 4242
+    assert state["answers"] == [{"questions": ["Which asset?"], "answer": "Use X"}]
+    assert state["bundle_revision"] == 1
+    assert state["approved_bundle"] == workflow.bundle_digest(state)
+
+
+def test_legacy_retry_binds_anchor_for_closed_question_marker(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        with connect() as conn:
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?",
+                         (json.dumps(legacy_v2_closed_question_retry_state()), task["id"]))
+        pi_worker_transport.release("1" * 32)
+        result = client.post(f"/api/tasks/{task['id']}/pi/resume", json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 202, result.text
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
+    assert row["phase"] == "dispatch"
+    saved = json.loads(row["state"])
+    assert saved["question_id"] == 4242
     assert saved["bundle_revision"] == 1
     assert saved["approved_bundle"] == pi_route.pi_workflow.bundle_digest(saved)
 
