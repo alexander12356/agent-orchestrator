@@ -5,10 +5,11 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .config import settings
@@ -28,6 +29,42 @@ PI_PHASES = {
     "operator": (0, "needs_human"), "done": (5, "pi_pr_ready"),
 }
 RUNNABLE = {"plan", "plan_review", "dispatch", "review", "pr"}
+PI_ROUTE_VERSION = 2
+SUPPORTED_PI_ROUTE_VERSIONS = frozenset({1, 2})
+V2_PLAN_PROMPT = (
+    "You are the Pi orchestrator for a Unity feature task. Act as the main coordinator: define the "
+    "required result, give concrete assignments to subagents and check their results before moving on. "
+    "Produce an SDD (specification) and an implementation plan with acceptance criteria and checks. "
+    "Use scout for facts about the current code and answer from its data. Use planner to prepare the "
+    "SDD and plan: first fix the requirements and testable acceptance criteria, then link each "
+    "implementation step to those criteria. Call architect only for a substantial architectural choice "
+    "with real consequences for data, compatibility, migration or subsystem interaction; give it a "
+    "concrete question, known options and constraints, then pass its conclusion back to planner. "
+    "If blocking questions arise, ask related questions together in one message and wait for the answer; "
+    "pass answers to planner before finalizing. Use the read-only reviewer subagent as a separate, "
+    "optional child of this same session, decided by you from planner's structured assessment: invoke it "
+    "at most once and apply at most one round of fixes; if a blocker remains after that, return it as a "
+    "blocker. Do not run roles as a mandatory pass, do not implement code, do not duplicate your "
+    "subagents' work, and wait for every invoked subagent. Return raw JSON in exactly one of these "
+    "shapes: "
+    '{"sdd":"...","plan":"...","criteria":["..."],"checks":["..."]} for a runnable task, '
+    '{"questions":["..."]} for unresolved product requirements, or {"blocker":"..."} when a human '
+    "blocker stops planning. The planner assessment must cover affected modules, contracts, data, "
+    "Unity, verified facts and assumptions, the test to run, confidence and reasons. Context data:\n"
+)
+
+
+def route_version(state: dict) -> int:
+    value = state.get("route_version", 1)
+    if type(value) is not int or value not in SUPPORTED_PI_ROUTE_VERSIONS:
+        raise ValueError(f"Unsupported Pi route version: {value!r}")
+    return value
+
+
+def new_scratch() -> Path:
+    parent = Path(tempfile.mkdtemp(prefix="orchestrator-pi-"))
+    os.chmod(parent, 0o700)
+    return parent
 
 
 def pin(conn, task, url: str):
@@ -39,7 +76,8 @@ def pin(conn, task, url: str):
         for row in conn.execute("SELECT branch_name, state FROM pi_tasks JOIN tasks ON tasks.id=task_id")
     ):
         raise ValueError("This repository and branch already belong to a Pi task")
-    conn.execute("INSERT INTO pi_tasks VALUES (?, 'plan', ?)", (task["id"], dumps(dict(repo=repo, url=url))))
+    conn.execute("INSERT INTO pi_tasks VALUES (?, 'plan', ?)",
+                 (task["id"], dumps(dict(repo=repo, url=url, route_version=PI_ROUTE_VERSION))))
     conn.execute("UPDATE tasks SET status='pi_queued', repository_url=?, updated_at=? WHERE id=?",
                  (url, now(), task["id"]))
 
@@ -68,7 +106,7 @@ def restore_checkout(url: str, ref: str, sha: str, path: Path):
     _git(["checkout", "--detach", sha], path)
 
 
-def draft_pr(state: dict, branch: str, title: str) -> str:
+def draft_pr(state: dict, branch: str, title: str, route_version: int = 1) -> str:
     """GitHub enforces one open PR for a head/base pair, even after a lost response."""
     repo, sha = state["repo"], state["approved_sha"]
     if sha != state["sha"]:
@@ -95,8 +133,9 @@ def draft_pr(state: dict, branch: str, title: str) -> str:
     if pr is None:
         # Do not issue a second create after an ambiguous response in this attempt.
         require_head(state["url"], branch, sha)
+        body = f"Implemented commit: `{sha}`" if route_version >= 2 else f"Reviewed commit: `{sha}`"
         pr = gh("--method", "POST", endpoint, "-f", f"head={branch}", "-f", "base=main",
-                "-f", f"title={title}", "-f", f"body=Reviewed commit: `{sha}`", "-F", "draft=true")
+                "-f", f"title={title}", "-f", f"body={body}", "-F", "draft=true")
     head = pr.get("head", {})
     base = pr.get("base", {})
     url = pr.get("html_url", "")
@@ -236,9 +275,13 @@ class PiWorkflow:
     async def step(self, task, state):
         task_id, phase, branch = task["id"], task["phase"], task["branch_name"]
         url = state["url"]
+        version = route_version(state)
         if phase == "pr":
-            pr_url = await asyncio.to_thread(draft_pr, state, branch, task["title"])
-            self.save(task_id, "done", state, pr_url=pr_url)
+            if version >= 2:
+                await self.pr_v2(task, state)
+            else:
+                pr_url = await asyncio.to_thread(draft_pr, state, branch, task["title"])
+                self.save(task_id, "done", state, pr_url=pr_url)
             return
 
         if phase == "plan" or "guard" not in state:
@@ -255,14 +298,24 @@ class PiWorkflow:
             ref = branch
         if not guard["branch_exists"] and phase != "review" and await asyncio.to_thread(remote_head, url, branch):
             raise ValueError("Branch appeared during planning")
+        if version >= 2 and phase == "dispatch":
+            self.save(task_id, phase, state)
+            await self.dispatch_v2(task, state)
+            return
         self.save(task_id, phase, state)
 
-        with TemporaryDirectory(prefix="orchestrator-pi-") as directory:
+        with tempfile.TemporaryDirectory(prefix="orchestrator-pi-") as directory:
             path = Path(directory) / "checkout"
             await asyncio.to_thread(restore_checkout, url, ref, sha, path)
             context = dumps(dict(title=task["title"], description=task["description"], sha=sha,
                                  plan=state.get("plan"), feedback=state.get("plan_feedback"), answers=state.get("answers", []),
                                  worker=state.get("worker_result")))
+            if version >= 2:
+                if phase == "plan":
+                    await self.plan_v2(task, state, context, path)
+                else:
+                    raise ValueError(f"Unsupported Pi v2 phase: {phase}")
+                return
             if phase == "plan":
                 result = await self.model(task_id, path, "Plan the Unity task. Use planner/scout subagents when available. "
                     'Do not implement. Wait for all subagents. Return raw JSON {"plan":"..."} or '
@@ -307,6 +360,94 @@ class PiWorkflow:
                 else:
                     state["guard"] = dict(repo=state["repo"], base=sha, branch_exists=True)
                     self.revise(task_id, state, "review_notes", result["notes"], "dispatch")
+
+    @staticmethod
+    def valid_v2_plan(result):
+        if set(result) != {"sdd", "plan", "criteria", "checks"}:
+            return False
+        if not all(isinstance(result[key], str) and result[key].strip() for key in ("sdd", "plan")):
+            return False
+        for key in ("criteria", "checks"):
+            value = result[key]
+            if not isinstance(value, list) or not 1 <= len(value) <= 50:
+                return False
+            if not all(isinstance(item, str) and item.strip() and len(item) <= 2000 for item in value):
+                return False
+        return True
+
+    @staticmethod
+    def worker_plan(state):
+        parts = []
+        if state.get("sdd"):
+            parts.append("# SDD\n" + state["sdd"])
+        if state.get("plan"):
+            parts.append("# Plan\n" + state["plan"])
+        if state.get("criteria"):
+            parts.append("# Acceptance criteria\n" + "\n".join(f"- {item}" for item in state["criteria"]))
+        if state.get("checks"):
+            parts.append("# Verification\n" + "\n".join(f"- {item}" for item in state["checks"]))
+        return "\n\n".join(parts)
+
+    async def plan_v2(self, task, state, context, path):
+        task_id = task["id"]
+        result = await self.model(task_id, path, V2_PLAN_PROMPT + context)
+        if set(result) == {"questions"}:
+            await self.ask(task, state, "plan", result["questions"])
+            return
+        if set(result) == {"blocker"}:
+            state["held_from"] = "plan"
+            self.save(task_id, "operator", state, reason=nonempty(result["blocker"], 2000))
+            return
+        if not self.valid_v2_plan(result):
+            raise ValueError("Invalid Pi v2 plan result")
+        state.update(
+            sdd=nonempty(result["sdd"]),
+            plan=nonempty(result["plan"]),
+            criteria=[nonempty(item, 2000) for item in result["criteria"]],
+            checks=[nonempty(item, 2000) for item in result["checks"]],
+            approved_plan=hashlib.sha256(result["plan"].encode()).hexdigest(),
+        )
+        self.save(task_id, "dispatch", state)
+
+    async def dispatch_v2(self, task, state):
+        task_id = task["id"]
+        if hashlib.sha256(state["plan"].encode()).hexdigest() != state.get("approved_plan"):
+            raise ValueError("Pi v2 plan is not approved")
+        state["run_id"] = uuid4().hex
+        self.save(task_id, "submitted", state)  # commit before the socket can send anything
+        try:
+            outcome = await pi_worker_transport.run(
+                run_id=state["run_id"], task_id=task_id, branch_name=task["branch_name"],
+                approved_plan=self.worker_plan(state), review_notes="", guard=state["guard"],
+                timeout=settings.pi_worker_timeout)
+        except PiWorkerUnavailable:
+            self.save(task_id, "dispatch", state)
+            return
+        except Exception:
+            state["held_from"] = "submitted"
+            self.save(task_id, "operator", state, reason="Unity assignment outcome uncertain; verify Worker journal and remote")
+            return
+        if outcome["status"] != "completed":
+            state["held_from"] = "submitted"
+            self.save(task_id, "operator", state, reason="Unity failed; reconcile before retrying")
+            return
+        state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=outcome["sha"])
+        self.save(task_id, "pr", state)
+
+    async def pr_v2(self, task, state):
+        task_id, branch, url = task["id"], task["branch_name"], state["url"]
+        sha = state["sha"]
+        if state.get("approved_sha") != sha or not SHA.fullmatch(sha):
+            raise ValueError("Worker SHA is not approved for PR")
+        parent = new_scratch()
+        try:
+            path = parent / "checkout"
+            await asyncio.to_thread(restore_checkout, url, branch, sha, path)
+            await asyncio.to_thread(_git, ["merge-base", "--is-ancestor", state["guard"]["base"], sha], path)
+            pr_url = await asyncio.to_thread(draft_pr, state, branch, task["title"], state.get("route_version", 1))
+            self.save(task_id, "done", state, pr_url=pr_url)
+        finally:
+            shutil.rmtree(parent, ignore_errors=True)
 
     @staticmethod
     def verdict(result, subject):
@@ -413,6 +554,7 @@ class PiWorkflow:
             raise ValueError("Task is not waiting for an operator")
         original = row["state"]
         state = json.loads(original)
+        version = route_version(state)
         prior = state.pop("held_from")
         if prior == "submitted":
             if run_id != state["run_id"] or question_id is not None or replan:
@@ -434,8 +576,12 @@ class PiWorkflow:
             elif (not retry_worker and confirmed_sha and SHA.fullmatch(confirmed_sha)
                   and not (state.get("review_notes") and confirmed_sha == state["guard"]["base"])):
                 await asyncio.to_thread(require_head, state["url"], branch, confirmed_sha)
-                state.update(sha=confirmed_sha, approved_sha=None, worker_result={"operator_confirmed": True})
-                phase = "review"
+                if version >= 2:
+                    state.update(sha=confirmed_sha, approved_sha=confirmed_sha, worker_result={"operator_confirmed": True})
+                    phase = "pr"
+                else:
+                    state.update(sha=confirmed_sha, approved_sha=None, worker_result={"operator_confirmed": True})
+                    phase = "review"
             else:
                 raise ValueError("Confirm the successful SHA or explicitly request a reconciled retry")
         elif prior == "publishing_question":

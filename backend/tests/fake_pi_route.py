@@ -27,7 +27,19 @@ assert Path("checkout-marker").is_file()
 request = read()
 prompt = request["message"]
 response(request, disposition="started")
-if prompt.startswith("Plan the"):
+if prompt.startswith("You are the Pi orchestrator"):
+    context = json.loads(prompt.split("Context data:\n")[1])
+    title = context.get("title")
+    if title == "Question":
+        result = {"questions": ["Which asset?"]}
+    elif title == "Blocker":
+        result = {"blocker": "Blocker from plan"}
+    elif title == "Invalid":
+        result = {"plan": "missing sdd"}
+    else:
+        result = {"sdd": "implement feature spec", "plan": "implement feature",
+                  "criteria": ["compiles"], "checks": ["run Unity batchmode"]}
+elif prompt.startswith("Plan the"):
     if '"title": "Question"' in prompt and '"answers": []' in prompt:
         result = {"questions": ["Which asset?"]}
     else:

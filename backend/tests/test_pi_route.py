@@ -1,9 +1,10 @@
+import asyncio
 import json
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -40,7 +41,8 @@ def harness(client, monkeypatch):
         if method == "POST":
             branch = next(arg[5:] for arg in argv if arg.startswith("head="))
             assert "draft=true" in argv
-            posts.append(dict(draft=True, state="open", html_url="https://github.com/owner/unity/pull/1",
+            body = next((arg[5:] for arg in argv if arg.startswith("body=")), "")
+            posts.append(dict(draft=True, state="open", html_url="https://github.com/owner/unity/pull/1", body=body,
                 head=dict(sha=remote[branch], ref=branch, repo=dict(full_name="Owner/Unity")),
                 base=dict(ref="main", repo=dict(full_name="Owner/Unity"))))
             data = posts[-1]
@@ -57,8 +59,9 @@ def harness(client, monkeypatch):
     return SimpleNamespace(remote=remote, posts=posts, gh=gh)
 
 
-def create(client, title="Happy"):
-    result = client.post("/api/tasks", json=dict(title=title, execution_mode="pi", repository_url=REPO, external_issue_id="issue-a"))
+def create(client, title="Happy", route_version=pi_route.PI_ROUTE_VERSION):
+    with patch.object(pi_route, "PI_ROUTE_VERSION", route_version):
+        result = client.post("/api/tasks", json=dict(title=title, execution_mode="pi", repository_url=REPO, external_issue_id="issue-a"))
     assert result.status_code == 201, result.text
     return result.json()
 
@@ -91,7 +94,7 @@ def report(worker, assignment, sha):
 
 @pytest.mark.parametrize("title", ["Happy", "Revise"])
 def test_model_worker_review_and_draft_pr(client, harness, title):
-    task = create(client, title)
+    task = create(client, title, route_version=1)
     task_id, branch = task["id"], task["branch_name"]
     phase(client, task, "dispatch")
     assert client.post(f"/api/tasks/{task_id}/start").status_code == 409
@@ -131,7 +134,7 @@ def test_model_worker_review_and_draft_pr(client, harness, title):
 
 
 def test_question_survives_recovery_and_webhook_correlates(client, harness):
-    task = create(client, "Question")
+    task = create(client, "Question", route_version=1)
     waiting = phase(client, task, "question")
     assert waiting["pi"]["questions"] == ["Which asset?"]
     pi_route.publish_questions.assert_awaited_once_with("issue-a", ["Which asset?"])
@@ -152,7 +155,7 @@ def test_question_survives_recovery_and_webhook_correlates(client, harness):
 
 
 def test_disconnect_holds_and_present_remote_head_does_not_retry(client, harness):
-    task = create(client)
+    task = create(client, route_version=1)
     phase(client, task, "dispatch")
     with socket(client) as worker:
         client.portal.call(pi_route.pi_workflow.schedule)
@@ -194,7 +197,7 @@ def test_default_is_legacy_and_pi_option_is_pinned(client, harness, monkeypatch)
 
 
 def test_stale_worker_sha_does_not_publish_or_retry(client, harness):
-    task = create(client)
+    task = create(client, route_version=1)
     phase(client, task, "dispatch")
     with socket(client) as worker:
         assignment = worker.receive_json()
@@ -207,7 +210,7 @@ def test_stale_worker_sha_does_not_publish_or_retry(client, harness):
 
 
 def test_restart_never_replays_an_unacknowledged_dispatch(client, harness):
-    task = create(client)
+    task = create(client, route_version=1)
     phase(client, task, "dispatch")
     with connect() as conn:
         state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
@@ -238,3 +241,152 @@ def test_checkout_rejects_a_fetched_tip_other_than_the_reviewed_commit(tmp_path)
     assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "HEAD"
     with pytest.raises(ValueError, match="tip"):
         pi_route.restore_checkout(str(repo), "feature", MAIN, tmp_path / "wrong-sha")
+
+
+def test_route_version_defaults_and_unknown_fail_closed():
+    assert pi_route.route_version({}) == 1
+    assert pi_route.route_version({"route_version": 1}) == 1
+    assert pi_route.route_version({"route_version": 2}) == 2
+    for value in (99, "2", None):
+        with pytest.raises(ValueError, match="Unsupported Pi route version"):
+            pi_route.route_version({"route_version": value})
+
+
+def test_missing_route_version_uses_old_route(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client, route_version=1)
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            state.pop("route_version", None)
+            conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+        done = phase(client, task, "done")
+    assert done["pi"]["sha"] == done["pi"]["approved_sha"] == FIRST
+    assert len(harness.posts) == 1
+    assert "Reviewed commit" in harness.posts[0]["body"]
+
+
+def test_v2_routine_dispatches_directly_and_publishes_without_review(client, harness, monkeypatch):
+    calls = []
+    original = pi_route.pi_workflow.model
+
+    async def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(pi_route.pi_workflow, "model", spy)
+    task = create(client)
+    phase(client, task, "dispatch")
+    assert len(calls) == 1 and "unity" not in calls[0]
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        assert assignment["guard"] == dict(repo="owner/unity", base=MAIN, branch_exists=False)
+        assert assignment["review_notes"] == ""
+        assert assignment["approved_plan"].startswith("# SDD\nimplement feature spec")
+        assert "# Acceptance criteria" in assignment["approved_plan"]
+        assert "# Verification" in assignment["approved_plan"]
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+        done = phase(client, task, "done")
+    assert done["pi"]["sha"] == done["pi"]["approved_sha"] == FIRST
+    assert len(harness.posts) == 1
+    assert "Reviewed" not in harness.posts[0]["body"]
+    assert "Implemented commit" in harness.posts[0]["body"]
+
+
+def test_v2_questions_and_blocker_hold_without_dispatch(client, harness):
+    question = create(client, "Question")
+    waiting = phase(client, question, "question")
+    assert waiting["pi"]["questions"] == ["Which asset?"]
+
+    blocked = create(client, "Blocker")
+    held = phase(client, blocked, "operator")
+    assert held["hold_reason"] == "Blocker from plan"
+    harness.gh.assert_not_called()
+
+    invalid = create(client, "Invalid")
+    held = phase(client, invalid, "operator")
+    assert "Pi stopped at plan" in held["hold_reason"]
+    harness.gh.assert_not_called()
+
+
+def test_v2_direct_transport_holds_on_disconnect_and_operator_confirms_to_pr(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        worker.send_json({**correlation(assignment), "type": ROSTER,
+                          "active_agents": [dict(id="interrupted", type="worker")]})
+        wait(client, task, lambda view: bool(view["pi"]["worker_agents"]))
+        harness.remote[task["branch_name"]] = FIRST
+    held = phase(client, task, "operator")
+    assert held["pi"]["run_id"] == assignment["run_id"]
+    assert held["pi"]["phase"] == "operator"
+    assert held["pi"]["approved_sha"] is None
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    assert client.post(f"/api/tasks/{task['id']}/pi/resume",
+                       json={"run_id": assignment["run_id"], "confirmed_sha": FIRST}).status_code == 202
+    done = phase(client, task, "done")
+    assert done["pi"]["sha"] == done["pi"]["approved_sha"] == FIRST
+    assert len(harness.posts) == 1
+
+
+def test_v2_pr_checks_ancestry_before_publishing(client, harness, monkeypatch):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+
+        def git(args, cwd=None):
+            if args[:2] == ["merge-base", "--is-ancestor"]:
+                raise RuntimeError("not ancestor")
+            return "diff"
+
+        monkeypatch.setattr(pi_route, "_git", git)
+        held = phase(client, task, "operator")
+    assert held["pi"]["sha"] == FIRST and held["pi"]["approved_sha"] == FIRST
+    harness.gh.assert_not_called()
+
+
+def test_v2_stale_remote_sha_does_not_publish(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = SECOND
+        report(worker, assignment, FIRST)
+        held = phase(client, task, "operator")
+    assert held["pi"]["sha"] == FIRST and held["pi"]["approved_sha"] == FIRST
+    harness.gh.assert_not_called()
+
+
+def test_v2_unavailable_worker_is_proven_unsent(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert pi_worker_transport.socket is None
+    asyncio.run(pi_route.pi_workflow.dispatch_v2(
+        {"id": task["id"], "branch_name": task["branch_name"]}, state))
+    with connect() as conn:
+        row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
+    assert row["phase"] == "dispatch"
+    saved = json.loads(row["state"])
+    assert saved["run_id"] and saved.get("held_from") is None
+    harness.gh.assert_not_called()
