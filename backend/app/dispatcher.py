@@ -16,7 +16,7 @@ from .repo import UNITY_PROJECT_DIRS, RepoError, prepare_checkout, repository_ur
 from .runner import ProcessRunner, RunResult, resumable_cli, signal_cli
 from .schemas import IntegrationSettings
 from .search import search_guidance
-from .telegram import notify_decision
+from .telegram import notify_decision, notify_pi
 from .tracker import find_reply, integration_settings, publish_questions
 from .worker_hub import hub
 
@@ -257,6 +257,13 @@ class Dispatcher:
     def queue_decision_notification(self, task_id: int, status: str) -> None:
         if settings.telegram_credentials_file:
             notification = asyncio.create_task(notify_decision(task_id, status))
+            self.pending.add(notification)
+            notification.add_done_callback(self.pending.discard)
+
+    def queue_pi_notification(self, task_id: int, event: str, *, reason: str | None = None,
+                              link: str | None = None) -> None:
+        if settings.telegram_credentials_file:
+            notification = asyncio.create_task(notify_pi(task_id, event, reason=reason, link=link))
             self.pending.add(notification)
             notification.add_done_callback(self.pending.discard)
 

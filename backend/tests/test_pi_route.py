@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import sys
 import threading
@@ -91,6 +92,33 @@ def socket(client):
 def report(worker, assignment, sha):
     worker.send_json({**correlation(assignment), "type": RESULT, "status": "completed", "sha": sha,
                       "summary": "implemented", "unity": "compiled"})
+
+
+def install_telegram(monkeypatch, tmp_path, ok=True):
+    credentials = tmp_path / "pi-telegram.json"
+    credentials.write_text(json.dumps({"botToken": "1:test", "chatId": 123}), encoding="utf-8")
+    monkeypatch.setattr(settings, "telegram_credentials_file", credentials)
+    messages = []
+
+    def telegram(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["chat_id"] == "123"
+        if not ok:
+            raise OSError("telegram network down")
+        messages.append(payload["text"])
+        return io.BytesIO(json.dumps({"ok": True}).encode("utf-8"))
+
+    monkeypatch.setattr("app.telegram.urlopen", telegram)
+    return messages
+
+
+def wait_messages(messages, count, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(messages) >= count:
+            return
+        time.sleep(0.03)
+    pytest.fail(f"Expected {count} Telegram message(s), got {len(messages)}: {messages}")
 
 
 @pytest.mark.parametrize("title", ["Happy", "Revise"])
@@ -393,6 +421,142 @@ def test_v2_questions_and_blocker_hold_without_dispatch(client, harness):
     held = phase(client, invalid, "operator")
     assert "Pi stopped at plan" in held["hold_reason"]
     harness.gh.assert_not_called()
+
+
+def test_v2_question_publishes_telegram_notification_with_link(client, harness, monkeypatch, tmp_path):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client, "Question")
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET external_issue_url=? WHERE id=?",
+                     ("https://yougile.example/issue-a", task["id"]))
+    messages = install_telegram(monkeypatch, tmp_path)
+    client.portal.call(pi_route.pi_workflow.schedule)
+    waiting = phase(client, task, "question")
+    assert waiting["pi"]["questions"] == ["Which asset?"]
+    wait_messages(messages, 1)
+    message, = messages
+    assert f"задача #{task['id']}" in message
+    assert "Question" in message
+    assert "YouGile" in message
+    assert "https://yougile.example/issue-a" in message
+
+
+def test_v2_blocker_telegram_notification_with_reason(client, harness, monkeypatch, tmp_path):
+    task = create(client, "Blocker")
+    messages = install_telegram(monkeypatch, tmp_path)
+    held = phase(client, task, "operator")
+    assert held["hold_reason"] == "Blocker from plan"
+    wait_messages(messages, 1)
+    assert "Blocker from plan" in messages[0]
+    assert "ждёт решения оператора" in messages[0]
+
+
+def test_v2_unity_uncertainty_telegram_notification_with_reason(client, harness, monkeypatch, tmp_path):
+    task = create(client)
+    messages = install_telegram(monkeypatch, tmp_path)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        worker.send_json({**correlation(assignment), "type": ROSTER,
+                          "active_agents": [dict(id="interrupted", type="worker")]})
+        wait(client, task, lambda view: bool(view["pi"]["worker_agents"]))
+        harness.remote[task["branch_name"]] = FIRST
+    held = phase(client, task, "operator")
+    assert held["hold_reason"] == "Unity assignment outcome uncertain; verify Worker journal and remote"
+    wait_messages(messages, 1)
+    assert "outcome uncertain" in messages[0]
+
+
+def test_v2_usage_limit_telegram_notification(client, harness, monkeypatch, tmp_path):
+    messages = install_telegram(monkeypatch, tmp_path)
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client, "Limit")
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+
+    async def limit_model(task_id, checkout, prompt, *, unity=None, session_id=None, persist_session=False):
+        raise pi_route.PiUsageLimit("11111111-1111-4111-8111-111111111111")
+
+    monkeypatch.setattr(pi_route.pi_workflow, "model", limit_model)
+    client.portal.call(pi_route.pi_workflow.schedule)
+    held = wait(client, task, lambda view: view["pi"]["phase"] == "operator")
+    assert "usage limit" in held["hold_reason"]
+    wait_messages(messages, 1)
+    assert "usage limit" in messages[0]
+
+
+def test_v2_draft_pr_telegram_notification_with_link(client, harness, monkeypatch, tmp_path):
+    task = create(client)
+    messages = install_telegram(monkeypatch, tmp_path)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+        done = phase(client, task, "done")
+    wait_messages(messages, 1)
+    assert done["pr_url"] in messages[0]
+    assert "pull request" in messages[0]
+
+
+def test_v1_question_does_not_send_pi_telegram(client, harness, monkeypatch, tmp_path):
+    messages = install_telegram(monkeypatch, tmp_path)
+    task = create(client, "Question", route_version=1)
+    waiting = phase(client, task, "question")
+    assert waiting["pi"]["questions"] == ["Which asset?"]
+    assert messages == []
+
+
+def test_v2_unpublished_draft_does_not_send_pi_telegram(client, harness, monkeypatch, tmp_path):
+    task = create(client)
+    messages = install_telegram(monkeypatch, tmp_path)
+    phase(client, task, "dispatch")
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+
+        def git(args, cwd=None):
+            if args[:2] == ["merge-base", "--is-ancestor"]:
+                raise RuntimeError("not ancestor")
+            return "diff"
+
+        monkeypatch.setattr(pi_route, "_git", git)
+        held = phase(client, task, "operator")
+    assert held["pi"]["sha"] == FIRST and held["pi"]["approved_sha"] == FIRST
+    harness.gh.assert_not_called()
+    assert messages == []
+
+
+def test_v2_manual_stop_does_not_send_pi_telegram(client, harness, monkeypatch, tmp_path):
+    task = create(client)
+    messages = install_telegram(monkeypatch, tmp_path)
+    view = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "stopped"
+    assert messages == []
+
+
+def test_v2_telegram_failure_does_not_break_question(client, harness, monkeypatch, tmp_path, caplog):
+    messages = install_telegram(monkeypatch, tmp_path, ok=False)
+    task = create(client, "Question")
+    waiting = phase(client, task, "question")
+    assert waiting["pi"]["questions"] == ["Which asset?"]
+    assert messages == []
+    assert "Telegram Pi notification failed" in caplog.text
 
 
 def test_v2_direct_transport_holds_on_disconnect_and_operator_confirms_to_pr(client, harness):

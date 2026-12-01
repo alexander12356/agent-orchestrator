@@ -18,6 +18,12 @@ ACTIONS = {
     "waiting_pr": "Проверьте pull request и выполните merge, если всё готово.",
 }
 
+PI_ACTIONS = {
+    "question": "Pi-задача опубликовала вопросы в YouGile. Ответьте на них в чате задачи.",
+    "operator": "Pi-задача остановлена и ждёт решения оператора.",
+    "pi_pr_ready": "Pi-задача создала черновик pull request. Проверьте изменения и выполните merge, если всё готово.",
+}
+
 
 def send_message(credentials_file: Path, message: str) -> None:
     credentials = json.loads(credentials_file.read_text(encoding="utf-8"))
@@ -73,3 +79,33 @@ async def notify_decision(task_id: int, status: str) -> None:
     except (OSError, ValueError, KeyError, TypeError):
         # Network exceptions may include the URL containing the bot token.
         logger.warning("Telegram notification failed for task #%s (%s)", task_id, status)
+
+
+async def notify_pi(task_id: int, event: str, *, reason: str | None = None, link: str | None = None) -> None:
+    credentials_file = settings.telegram_credentials_file
+    if not credentials_file or event not in PI_ACTIONS:
+        return
+    with connect() as conn:
+        task = conn.execute(
+            "SELECT title, external_issue_key FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+    if not task:
+        return
+
+    label = f"{task['external_issue_key']} · " if task["external_issue_key"] else ""
+    lines = [
+        f"Meku Agent Ops · Pi · {label}задача #{task_id}",
+        task["title"][:500],
+        PI_ACTIONS[event],
+    ]
+    if reason:
+        lines.append(reason[:600])
+    if link:
+        lines.append(link[:500])
+
+    try:
+        await asyncio.to_thread(send_message, credentials_file, "\n".join(lines))
+    except (OSError, ValueError, KeyError, TypeError):
+        # Network exceptions may include the URL containing the bot token.
+        logger.warning("Telegram Pi notification failed for task #%s (%s)", task_id, event)

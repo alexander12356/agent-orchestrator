@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .config import settings
 from .database import connect, dumps, now, transaction
+from .dispatcher import dispatcher
 from .pi_worker_protocol import SHA, github_repository
 from .pi_worker_transport import PiWorkerUnavailable, pi_worker_transport
 from .repo import _git
@@ -288,6 +289,15 @@ class PiWorkflow:
         conn.execute("UPDATE tasks SET status=?, current_stage=COALESCE(NULLIF(?,0), current_stage), hold_reason=?, "
                      "pr_url=COALESCE(?,pr_url), updated_at=? WHERE id=?",
                      (status, stage, reason, pr_url, now(), task_id))
+
+    def queue_notification(self, task_id, event, *, reason=None, link=None):
+        dispatcher.queue_pi_notification(task_id, event, reason=reason, link=link)
+
+    def hold_operator(self, task_id, state, reason, *, notify=True):
+        """Persist a Pi operator checkpoint, then notify (v2 only) after the commit."""
+        self.save(task_id, "operator", state, reason=reason)
+        if notify and route_version(state) >= 2:
+            self.queue_notification(task_id, "operator", reason=reason)
 
     def record_subagents(self, state, source, run_id, agents):
         if not run_id or not isinstance(agents, list) or not agents:
@@ -649,7 +659,7 @@ class PiWorkflow:
                 raise ValueError("Pi usage limit did not leave a resumable session") from exc
             state["held_from"] = phase
             state["pi_session"] = {"id": exc.session_id, "scratch": str(parent), "phase": phase}
-            self.save(task_id, "operator", state, reason=(
+            self.hold_operator(task_id, state, (
                 f"Pi usage limit reached during {phase}. Resume continues this Pi session after the limit resets."))
             kept = True
 
@@ -782,7 +792,7 @@ class PiWorkflow:
             return
         if set(result) == {"blocker"}:
             state["held_from"] = "plan"
-            self.save(task_id, "operator", state, reason=nonempty(result["blocker"], 2000))
+            self.hold_operator(task_id, state, nonempty(result["blocker"], 2000))
             return
         if not self.valid_v2_plan(result):
             raise ValueError("Invalid Pi v2 plan result")
@@ -812,12 +822,12 @@ class PiWorkflow:
         except Exception:
             state["held_from"] = "submitted"
             self.record_worker_subagents(state, state["run_id"])
-            self.save(task_id, "operator", state, reason="Unity assignment outcome uncertain; verify Worker journal and remote")
+            self.hold_operator(task_id, state, "Unity assignment outcome uncertain; verify Worker journal and remote")
             return
         if outcome["status"] != "completed":
             state["held_from"] = "submitted"
             self.record_worker_subagents(state, state["run_id"])
-            self.save(task_id, "operator", state, reason="Unity failed; reconcile before retrying")
+            self.hold_operator(task_id, state, "Unity failed; reconcile before retrying", notify=False)
             return
         self.record_worker_subagents(state, state["run_id"])
         state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=outcome["sha"])
@@ -835,6 +845,8 @@ class PiWorkflow:
             await asyncio.to_thread(_git, ["merge-base", "--is-ancestor", state["guard"]["base"], sha], path)
             pr_url = await asyncio.to_thread(draft_pr, state, branch, task["title"], state.get("route_version", 1))
             self.save(task_id, "done", state, pr_url=pr_url)
+            if route_version(state) >= 2:
+                self.queue_notification(task_id, "pi_pr_ready", link=pr_url)
         finally:
             shutil.rmtree(parent, ignore_errors=True)
 
@@ -875,12 +887,12 @@ class PiWorkflow:
             except Exception:
                 state["held_from"] = "submitted"
                 self.record_worker_subagents(state, state["run_id"])
-                self.save(task_id, "operator", state, reason="Unity assignment outcome uncertain; verify Worker journal and remote")
+                self.hold_operator(task_id, state, "Unity assignment outcome uncertain; verify Worker journal and remote")
                 return "Assignment outcome uncertain. Stop; do not retry."
             if outcome["status"] != "completed" or (state.get("review_notes") and outcome["sha"] == state.get("sha")):
                 state["held_from"] = "submitted"
                 self.record_worker_subagents(state, state["run_id"])
-                self.save(task_id, "operator", state, reason="Unity failed or produced no revised commit; reconcile before retrying")
+                self.hold_operator(task_id, state, "Unity failed or produced no revised commit; reconcile before retrying")
                 return "Worker failed. Stop; do not retry."
             self.record_worker_subagents(state, state["run_id"])
             state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=None)
@@ -907,6 +919,8 @@ class PiWorkflow:
             raise ValueError("Pi questions require a linked YouGile issue")
         state["question_id"] = await publish_questions(issue, questions)
         self.save(task["id"], "question", state)
+        if route_version(state) >= 2:
+            self.queue_notification(task["id"], "question", link=task["external_issue_url"] or None)
 
     def waiting(self, issue=None):
         with connect() as conn:
