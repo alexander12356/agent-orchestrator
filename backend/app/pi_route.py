@@ -962,6 +962,35 @@ class PiWorkflow:
         return hashlib.sha256(cls.worker_plan(state).encode()).hexdigest()
 
     @classmethod
+    def upgrade_legacy_bundle(cls, state):
+        """Bind the approval anchor on a legacy Pi v2 checkpoint that predates it.
+
+        Older v2 checkpoints carry a valid ``approved_plan`` signature but
+        neither ``approved_bundle`` nor ``bundle_revision``, so a legitimate
+        operator pre-push retry would pass the API and then fail dispatch.
+        Only that exact legacy shape is upgraded from the current bundle, and
+        only while the structured state and the old plan signature still hold
+        and no question/resume checkpoint is attached. A partially signed,
+        already signed or drifted checkpoint is never re-signed; v1 is skipped.
+        """
+        if route_version(state) < 2:
+            return False
+        if "approved_bundle" in state or "bundle_revision" in state:
+            return False
+        if any(state.get(key) for key in (
+                "worker_questions", "worker_question_link", "worker_resume", "publish_started",
+                "question_id", "question_approved_bundle", "question_bundle_revision",
+                "question_contract_digest")):
+            return False
+        if not cls.valid_v2_plan({key: state.get(key) for key in ("sdd", "plan", "criteria", "checks")}):
+            return False
+        if hashlib.sha256(state["plan"].encode()).hexdigest() != state.get("approved_plan"):
+            return False
+        state["approved_bundle"] = cls.bundle_digest(state)
+        state["bundle_revision"] = 1
+        return True
+
+    @classmethod
     def contract_digest(cls, state):
         """Digest of the approved structured contract without accepted answers.
 
@@ -1499,6 +1528,8 @@ class PiWorkflow:
                     if await asyncio.to_thread(remote_head, state["url"], branch) is not None:
                         raise ValueError("Cannot retry: task branch exists on the remote")
                     await asyncio.to_thread(require_head, state["url"], "main", guard["base"])
+                if self.upgrade_legacy_bundle(state):
+                    log.warning("Pi task %s: bound the approval anchor of a legacy v2 checkpoint", task_id)
                 pi_worker_transport.release(run_id)
                 state.pop("durable_reserve", None)
                 state.pop("request_id", None)

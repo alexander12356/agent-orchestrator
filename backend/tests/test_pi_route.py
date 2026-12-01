@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import sys
@@ -1554,3 +1555,76 @@ def test_v2_in_flight_question_publication_holds_for_confirmation(client, harnes
     assert saved["held_from"] == "publishing_question"
     client.portal.call(pi_route.pi_workflow.schedule)
     assert pi_route.publish_questions.await_count == 0
+
+
+def legacy_v2_retry_state(run_id="1" * 32):
+    """Shape of a Pi v2 checkpoint written before the approved-bundle anchor."""
+    state = {
+        "repo": "owner/unity", "url": REPO, "route_version": 2, "held_from": "submitted",
+        "run_id": run_id, "guard": {"repo": "owner/unity", "base": MAIN, "branch_exists": False},
+        "sdd": "spec", "plan": "plan", "criteria": ["compiles"], "checks": ["run tests"],
+    }
+    state["approved_plan"] = hashlib.sha256(state["plan"].encode()).hexdigest()
+    return state
+
+
+@pytest.mark.parametrize("mutation", [
+    {"plan": "plan changed after approval"},
+    {"bundle_revision": 2},
+    {"worker_questions": ["Which asset?"]},
+    {"approved_bundle": "0" * 64, "bundle_revision": 1},
+    {"criteria": []},
+    {"route_version": 1},
+])
+def test_legacy_bundle_upgrade_refuses_incomplete_or_tampered_checkpoints(mutation):
+    workflow = pi_route.pi_workflow
+    legacy = legacy_v2_retry_state()
+    state = {**legacy, **mutation}
+    assert workflow.upgrade_legacy_bundle(state) is False
+    assert state == {**legacy, **mutation}
+
+
+def test_legacy_retry_binds_missing_approval_anchor_before_dispatch(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            legacy = legacy_v2_retry_state()
+            for key in ("approved_bundle", "bundle_revision"):
+                assert key not in legacy
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?",
+                         (json.dumps(legacy), task["id"]))
+        pi_worker_transport.release("1" * 32)
+        result = client.post(f"/api/tasks/{task['id']}/pi/resume", json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 202, result.text
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
+    assert row["phase"] == "dispatch"
+    saved = json.loads(row["state"])
+    assert saved["bundle_revision"] == 1
+    assert saved["approved_bundle"] == pi_route.pi_workflow.bundle_digest(saved)
+
+
+def test_legacy_retry_does_not_resign_a_tampered_checkpoint(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        with connect() as conn:
+            state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+            legacy = legacy_v2_retry_state()
+            legacy["plan"] = "plan changed after approval"
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?",
+                         (json.dumps(legacy), task["id"]))
+        result = client.post(f"/api/tasks/{task['id']}/pi/resume", json={"run_id": "1" * 32, "retry_worker": True})
+        assert result.status_code == 202, result.text
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        saved = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    assert "approved_bundle" not in saved
+    assert "bundle_revision" not in saved
