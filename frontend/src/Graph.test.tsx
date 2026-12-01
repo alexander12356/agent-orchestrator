@@ -162,8 +162,8 @@ it('renders Pi v2 stages, PR result and published questions with accepted answer
   expect(screen.getByText('Требования к фиче')).toBeInTheDocument();
   expect(screen.getByText('Which asset?')).toBeInTheDocument();
   expect(screen.getByText('Use the cabin.')).toBeInTheDocument();
-  expect(screen.getByText('planner')).toBeInTheDocument();
-  expect(screen.getByText('srv-1')).toBeInTheDocument();
+  expect(screen.getByText('Оркестратор')).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Planner' })).getByText(/srv-1/)).toBeInTheDocument();
 });
 
 it('renders Pi v2 subagent history with status, model and metrics', () => {
@@ -183,13 +183,63 @@ it('renders Pi v2 subagent history with status, model and metrics', () => {
   };
   render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
 
-  expect(screen.getByText('planner')).toBeInTheDocument();
-  expect(screen.getByText('scout')).toBeInTheDocument();
-  expect(screen.getByText('Завершён')).toBeInTheDocument();
-  expect(screen.getByText('Выполняется')).toBeInTheDocument();
-  expect(screen.getByText('Модель: fake/model · high')).toBeInTheDocument();
-  expect(screen.getByText(/16 tok · Вход 10 · Выход 2 · Кэш 3\/1/)).toBeInTheDocument();
-  expect(screen.getByText(/≥ 6 tok · Вход 5 · Выход 1 · Кэш 0\/0/)).toBeInTheDocument();
+  const planner = screen.getByRole('treeitem', { name: 'Planner' });
+  const scout = screen.getByRole('treeitem', { name: 'Scout' });
+  expect(within(planner).getByText('Завершён')).toBeInTheDocument();
+  expect(within(planner).getByText('Модель: fake/model · high')).toBeInTheDocument();
+  expect(within(planner).getByText(/16 tok · Вход 10 · Выход 2 · Кэш 3\/1/)).toBeInTheDocument();
+  expect(within(scout).getByText('Выполняется')).toBeInTheDocument();
+  expect(within(scout).getByText(/≥ 6 tok · Вход 5 · Выход 1 · Кэш 0\/0/)).toBeInTheDocument();
+  expect(within(screen.getByRole('list')).getAllByText(/run-1/).length).toBeGreaterThan(0);
+});
+
+it('keeps one stable card per Pi v2 role and animates only the running role', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 11, title: 'Pi v2 stable tree', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-11', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], subagents: [
+      { id: 'p1', type: 'planner', status: 'completed', source: 'server', run_id: 'run-1',
+        usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, total_tokens: 2 } },
+      { id: 'p2', type: 'planner', status: 'running', source: 'server', run_id: 'run-2',
+        usage: { input: 3, output: 1, cache_read: 0, cache_write: 0, total_tokens: 4 } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  expect(screen.getAllByRole('treeitem')).toHaveLength(6);
+  const planner = screen.getByRole('treeitem', { name: 'Planner' });
+  const scout = screen.getByRole('treeitem', { name: 'Scout' });
+  expect(within(planner).getByText(/Запусков:\s*2/)).toBeInTheDocument();
+  expect(planner.querySelector('.motion-safe\\:animate-spin')).toBeInTheDocument();
+  expect(planner.querySelector('.motion-safe\\:animate-ping')).toBeInTheDocument();
+  expect(scout.querySelector('.motion-safe\\:animate-spin')).not.toBeInTheDocument();
+});
+
+it('filters Pi v2 telemetry by source while keeping one card per role', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 12, title: 'Pi v2 source filter', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-12', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [], subagents: [
+      { id: 'srv', type: 'planner', status: 'completed', source: 'server', run_id: 'run-srv',
+        usage: { input: 2, output: 1, cache_read: 0, cache_write: 0, total_tokens: 3 } },
+      { id: 'wk', type: 'worker', status: 'running', source: 'worker', run_id: 'run-wk',
+        usage: { input: 4, output: 1, cache_read: 0, cache_write: 0, total_tokens: 5 } },
+    ] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const planner = screen.getByRole('treeitem', { name: 'Planner' });
+  const worker = screen.getByRole('treeitem', { name: 'Worker' });
+  expect(within(planner).getByText('Завершён')).toBeInTheDocument();
+  expect(within(worker).getByText('Ожидает')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  expect(within(planner).getByText('Ожидает')).toBeInTheDocument();
+  expect(within(worker).getByText('Выполняется')).toBeInTheDocument();
 });
 
 it('scopes Pi v2 child identity by source and keeps orphans visible', () => {
@@ -205,14 +255,17 @@ it('scopes Pi v2 child identity by source and keeps orphans visible', () => {
   const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
   const { rerender } = render(<Graph {...props} task={task}/>);
 
-  expect(screen.getByText('planner')).toBeInTheDocument();
+  expect(screen.getByRole('treeitem', { name: 'Planner' })).toBeInTheDocument();
+  expect(screen.getByRole('treeitem', { name: 'Worker' })).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Planner' })).getByText(/Живые: same/)).toBeInTheDocument();
+
   fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
-  expect(screen.getByText('worker')).toBeInTheDocument();
-  expect(screen.getByText('← missing-parent')).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Worker' })).getByText(/same ← missing-parent/)).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Planner' })).queryByText(/Живые:/)).not.toBeInTheDocument();
 
   rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, worker_agents: [] } }}/>);
-  expect(screen.getByText('Нет данных')).toBeInTheDocument();
-  expect(screen.queryByText('Пройден')).not.toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Worker' })).getByText('Ожидает')).toBeInTheDocument();
+  expect(within(screen.getByRole('treeitem', { name: 'Worker' })).queryByText(/Живые:/)).not.toBeInTheDocument();
 });
 
 it('shows Pi v2 stage controls with honest disabled reasons', () => {

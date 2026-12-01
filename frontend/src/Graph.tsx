@@ -1,7 +1,7 @@
 import TokenUsage from './TokenUsage';
 import { Background, Controls, Edge, Handle, MarkerType, Node, NodeProps, Position, ReactFlow } from '@xyflow/react';
 import { CheckCircle2, Circle, CircleAlert, CirclePause, Clock, Flame, GitPullRequest, LoaderCircle, Lock, UserRound } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, fmtTokens, piControl, spentTokens, sumUsage } from './api';
 import { Avatar, QuestionIcon } from './components';
 import ArtifactEdge from './ArtifactEdge';
@@ -9,7 +9,7 @@ import Inspector, { InspectorTab } from './Inspector';
 import RevisionWindow from './RevisionWindow';
 import TaskDescription from './TaskDescription';
 import WorkerStatus from './WorkerStatus';
-import { Agent, PiAgent, PiSubagent, PiTask, Task, TokenUsage as Usage, WorkerHealth } from './types';
+import { Agent, PiAgent, PiSubagent, PiSubagentUsage, PiTask, Task, TokenUsage as Usage, WorkerHealth } from './types';
 
 const titles = ['Тех. документация', 'Ревью документации', 'Реализация', 'Ревью реализации', 'PR · Человек'];
 const envs = ['VDS', 'VDS', 'Local Unity Worker', 'VDS', 'GitHub'];
@@ -71,44 +71,164 @@ function StageNode({ data: d, selected }: NodeProps<StageGraphNode>) {
   </div>;
 }
 
-type PiChildNode = Node<{
-  agent: PiSubagent;
-  source: 'server' | 'worker';
-  active: boolean;
-}, 'piChild'>;
+const piRoles = ['scout', 'planner', 'worker', 'architect', 'reviewer'] as const;
+type PiRole = typeof piRoles[number];
+const piRoleLabels: Record<PiRole, string> = {
+  scout: 'Scout',
+  planner: 'Planner',
+  worker: 'Worker',
+  architect: 'Architect',
+  reviewer: 'Reviewer',
+};
 
-const piChildStatus: Record<string, { label: string; color: string } | undefined> = {
+const piRoleStatuses: Record<string, { label: string; color: string } | undefined> = {
   running: { label: 'Выполняется', color: 'text-amber-300' },
   completed: { label: 'Завершён', color: 'text-emerald-400' },
   failed: { label: 'Ошибка', color: 'text-rose-400' },
+  active: { label: 'Активен', color: 'text-amber-300' },
+  idle: { label: 'Ожидает', color: 'text-slate-500' },
+  unknown: { label: 'Статус неизвестен', color: 'text-slate-500' },
 };
 
-function PiChildNode({ data: d, selected }: NodeProps<PiChildNode>) {
-  const status = piChildStatus[d.agent.status ?? ''];
-  const usage = d.agent.usage;
-  const total = usage ? usage.input + usage.output + usage.cache_read + usage.cache_write : null;
-  return <div className={`card w-64 p-3 transition ${selected ? '!border-indigo-300 !bg-indigo-500/10 ring-2 ring-indigo-400/40' : d.active ? '!border-amber-400/70' : ''}`}>
-    <Handle id="parent-target" type="target" position={Position.Top} className="!bg-slate-500"/>
-    <Handle id="child-source" type="source" position={Position.Bottom} className="!bg-slate-500"/>
+const piRoleStatusIcons: Record<string, typeof Circle> = {
+  running: LoaderCircle,
+  completed: CheckCircle2,
+  failed: CircleAlert,
+  active: Circle,
+  idle: Circle,
+  unknown: Circle,
+};
+
+function piRoleOf(type?: string | null): PiRole | null {
+  const value = (type ?? '').trim().toLowerCase();
+  return (piRoles as readonly string[]).includes(value) ? value as PiRole : null;
+}
+
+function sortPiRuns(runs: PiSubagent[]) {
+  return [...runs].sort((a, b) => (a.started_at ?? Number.MAX_SAFE_INTEGER) - (b.started_at ?? Number.MAX_SAFE_INTEGER));
+}
+
+function sumPiUsage(runs: PiSubagent[]) {
+  let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, totalTokens = 0, hasUsage = false;
+  let source: PiSubagentUsage['source'];
+  for (const run of runs) {
+    const usage = run.usage;
+    if (!usage) continue;
+    hasUsage = true;
+    input += usage.input || 0;
+    output += usage.output || 0;
+    cacheRead += usage.cache_read || 0;
+    cacheWrite += usage.cache_write || 0;
+    totalTokens += usage.total_tokens || 0;
+    source = usage.source;
+  }
+  if (!hasUsage) return null;
+  return {
+    usage: { input, output, cache_read: cacheRead, cache_write: cacheWrite, total_tokens: totalTokens, source },
+    partial: runs.some(run => !run.usage),
+  };
+}
+
+function PiRoleCard({ role, runs, roster }: { role: PiRole; runs: PiSubagent[]; roster: PiAgent[] }) {
+  const sorted = sortPiRuns(runs);
+  const running = sorted.some(run => run.status === 'running');
+  const latestKnown = sorted.filter(run => run.status && piRoleStatuses[run.status]).at(-1);
+  const statusKey = running ? 'running' : latestKnown?.status ?? (roster.length && !sorted.length ? 'active' : sorted.length ? 'unknown' : 'idle');
+  const status = piRoleStatuses[statusKey] ?? piRoleStatuses.unknown!;
+  const StatusIcon = piRoleStatusIcons[statusKey] ?? Circle;
+  const usage = sumPiUsage(sorted);
+  const estimated = !!usage && (usage.partial || usage.usage.source === 'messages');
+  const latest = sorted.at(-1);
+  return <div className={`card relative flex h-full flex-col gap-2 p-3 transition ${running ? '!border-amber-400/70 ring-2 ring-amber-400/40' : statusKey === 'completed' ? '!border-emerald-700/70' : ''}`}>
     <div className="flex items-start justify-between gap-2">
-      <div className="min-w-0">
-        <div className="truncate text-xs font-semibold text-slate-200">{d.agent.type}</div>
-        <div className="mt-1 truncate font-mono text-[10px] text-slate-500">{d.agent.id}</div>
-        {d.agent.parent_id && <div className="mt-1 truncate font-mono text-[10px] text-slate-500">← {d.agent.parent_id}</div>}
-      </div>
-      {d.active && <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-300 motion-safe:animate-pulse" aria-label="Активен"/>}
+      <span className="text-xs font-semibold text-slate-200">{piRoleLabels[role]}</span>
+      <StatusIcon size={15} className={`shrink-0 ${status.color}${statusKey === 'running' ? ' motion-safe:animate-spin' : ''}`} aria-hidden="true"/>
     </div>
-    <div className="mt-2 border-t border-slate-800 pt-2 text-[10px]">
-      <div className={status?.color ?? 'text-slate-500'}>{status?.label ?? (d.agent.status || 'Статус неизвестен')}</div>
-      {d.agent.model && <div className="mt-1 truncate text-slate-400" title={d.agent.model}>Модель: {d.agent.model}{d.agent.thinking ? ` · ${d.agent.thinking}` : ''}</div>}
-      <div className="mt-1 text-slate-500">
-        {usage ? <>{usage.source === 'messages' ? '≥ ' : ''}{fmtTokens(total ?? 0)} tok · Вход {usage.input} · Выход {usage.output} · Кэш {usage.cache_read}/{usage.cache_write}</> : 'Метрики: нет данных'}
-      </div>
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+      <span className={status.color}>{status.label}</span>
+      {roster.length > 0 && <span className="text-slate-500">· Активных: {roster.length}</span>}
+      {sorted.length > 0 && <span className="text-slate-500">· Запусков: {sorted.length}</span>}
+    </div>
+    {roster.length > 0 && <div className="truncate text-[10px] text-slate-500" title={roster.map(agent => `${agent.id}${agent.parent_id ? ` ← ${agent.parent_id}` : ''}`).join(', ')}>Живые: {roster.map(agent => `${agent.id}${agent.parent_id ? ` ← ${agent.parent_id}` : ''}`).join(', ')}</div>}
+    {latest?.model && <div className="truncate text-[10px] text-indigo-300" title={`Модель: ${latest.model}${latest.thinking ? ` · ${latest.thinking}` : ''}`}>Модель: {latest.model}{latest.thinking ? ` · ${latest.thinking}` : ''}</div>}
+    <div className="mt-auto border-t border-slate-800 pt-2 text-[10px] text-slate-400">
+      {usage ? <>{estimated ? '≥ ' : ''}{fmtTokens(usage.usage.total_tokens)} tok · Вход {usage.usage.input} · Выход {usage.usage.output} · Кэш {usage.usage.cache_read}/{usage.usage.cache_write}</> : 'Метрики: нет данных'}
+    </div>
+    {statusKey === 'running' && <span className="absolute -right-1.5 -top-1.5 flex h-3 w-3" aria-hidden="true"><span className="absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-70 motion-safe:animate-ping"/><span className="relative inline-flex h-3 w-3 rounded-full bg-amber-300"/></span>}
+  </div>;
+}
+
+function PiV2Tree({ runsByRole, rosterByRole, source }: { runsByRole: Record<PiRole, PiSubagent[]>; rosterByRole: Record<PiRole, PiAgent[]>; source: 'server' | 'worker' }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const roleRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const [paths, setPaths] = useState<string[]>([]);
+
+  useLayoutEffect(() => {
+    const update = () => {
+      const container = containerRef.current;
+      const root = rootRef.current;
+      if (!container || !root) return;
+      const containerRect = container.getBoundingClientRect();
+      const rootRect = root.getBoundingClientRect();
+      if (!containerRect.width || !containerRect.height || !rootRect.width || !rootRect.height) return;
+      const fromX = rootRect.left + rootRect.width / 2 - containerRect.left;
+      const fromY = rootRect.bottom - containerRect.top;
+      const next: string[] = [];
+      roleRefs.current.forEach(el => {
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const toX = rect.left + rect.width / 2 - containerRect.left;
+        const toY = rect.top - containerRect.top;
+        const midY = (fromY + toY) / 2;
+        next.push(`M ${fromX} ${fromY} C ${fromX} ${midY}, ${toX} ${midY}, ${toX} ${toY}`);
+      });
+      setPaths(next);
+    };
+    update();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    [containerRef.current, rootRef.current, ...roleRefs.current].forEach(el => el && observer?.observe(el));
+    return () => observer?.disconnect();
+  }, [runsByRole, rosterByRole]);
+
+  return <div ref={containerRef} role="tree" aria-label="Исполнители Pi v2" className="relative p-4">
+    <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">{paths.map((d, index) => <path key={index} d={d} fill="none" stroke="#52617d" strokeWidth="1.5"/>)}</svg>
+    <div ref={rootRef} role="treeitem" aria-level={1} aria-label="Оркестратор" className="card relative z-10 mx-auto w-52 p-3 text-center">
+      <div className="text-sm font-semibold text-slate-100">Оркестратор</div>
+      <div className="mt-1 text-[10px] uppercase tracking-wide text-slate-500">{source === 'server' ? 'Server · Документация' : 'Unity Worker · Реализация'}</div>
+    </div>
+    <div className="relative z-10 mt-14 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      {piRoles.map((role, index) => <div key={role} ref={el => { roleRefs.current[index] = el; }} role="treeitem" aria-level={2} aria-label={piRoleLabels[role]}><PiRoleCard role={role} runs={runsByRole[role]} roster={rosterByRole[role]}/></div>)}
     </div>
   </div>;
 }
 
-const nodeTypes = { stage: StageNode, piChild: PiChildNode };
+function PiRunHistory({ runs, source }: { runs: PiSubagent[]; source: 'server' | 'worker' }) {
+  const sorted = sortPiRuns(runs);
+  if (!sorted.length) return <p className="px-4 py-3 text-[11px] text-slate-600">Телеметрия по источнику {source === 'server' ? 'Server' : 'Unity Worker'} отсутствует</p>;
+  return <ol className="scrollbar max-h-44 space-y-2 overflow-y-auto px-4 pb-3">
+    {sorted.map((run, index) => {
+      const role = piRoleOf(run.type);
+      const status = piRoleStatuses[run.status ?? ''] ?? { label: run.status || 'Статус неизвестен', color: 'text-slate-500' };
+      const usage = run.usage;
+      const total = usage ? usage.input + usage.output + usage.cache_read + usage.cache_write : null;
+      return <li key={`${run.run_id ?? 'live'}:${run.id}:${index}`} className="rounded border border-slate-800 bg-slate-900/40 px-3 py-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="font-semibold text-slate-200">{role ? piRoleLabels[role] : run.type || 'Субагент'}</span>
+          {!role && run.type && <span className="badge badge-gray">{run.type}</span>}
+          <span className={status.color}>{status.label}</span>
+          {run.run_id && <code className="font-mono text-[10px] text-slate-500">{run.run_id}</code>}
+          <code className="font-mono text-[10px] text-slate-600">{run.id}</code>
+        </div>
+        {run.model && <div className="mt-1 truncate text-indigo-300" title={`Модель: ${run.model}${run.thinking ? ` · ${run.thinking}` : ''}`}>Модель: {run.model}{run.thinking ? ` · ${run.thinking}` : ''}</div>}
+        <div className="mt-1 text-slate-400">{usage ? <>{usage.source === 'messages' ? '≥ ' : ''}{fmtTokens(total ?? 0)} tok · Вход {usage.input} · Выход {usage.output} · Кэш {usage.cache_read}/{usage.cache_write}</> : 'Метрики: нет данных'}</div>
+      </li>;
+    })}
+  </ol>;
+}
+
+const nodeTypes = { stage: StageNode };
 const edgeTypes = { artifact: ArtifactEdge };
 
 const piPhases: Record<string, string> = {
@@ -173,23 +293,25 @@ function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reloa
     ? 'Ожидание зависимостей' : task.status === 'pi_queued' ? 'В очереди' : pi.stopping ? 'Остановка…' : piPhases[pi.phase] ?? pi.phase;
   const prStatus = task.merged_to_main ? 'Влито в main' : pi.phase === 'done' ? 'Черновик PR открыт' : pi.phase === 'pr' ? 'Открытие черновика PR' : 'Ожидается';
   const source = tab === 'documentation' ? 'server' as const : 'worker' as const;
-  const activeAgents = tab === 'documentation' ? pi.server_agents : pi.worker_agents;
-  const metrics = (pi.subagents ?? []).filter(agent => agent.source === source);
-  const agents: PiSubagent[] = metrics.length ? metrics : activeAgents.map(agent => ({ ...agent, source }));
-  const nodeId = (agent: PiSubagent) => `${source}:${agent.run_id ?? 'live'}:${agent.id}`;
-  const nodes: PiChildNode[] = useMemo(() => agents.map((agent, index) => ({
-    id: nodeId(agent),
-    type: 'piChild',
-    position: { x: index * 224, y: 0 },
-    data: { agent, source, active: agent.status === 'running' || (!metrics.length && !agent.status) },
-  })), [agents, source]);
-  const edges: Edge[] = useMemo(() => {
-    const ids = new Map(agents.map(agent => [`${agent.run_id ?? 'live'}:${agent.id}`, nodeId(agent)]));
-    return agents.filter(agent => agent.parent_id && ids.has(`${agent.run_id ?? 'live'}:${agent.parent_id}`))
-      .map(agent => ({ id: `${source}:${agent.run_id ?? 'live'}:${agent.parent_id}->${agent.id}`,
-        source: ids.get(`${agent.run_id ?? 'live'}:${agent.parent_id}`)!,
-        target: nodeId(agent) }));
-  }, [agents, source]);
+  const roster = source === 'server' ? pi.server_agents : pi.worker_agents;
+  const sourceRuns = useMemo(() => (pi.subagents ?? []).filter(agent => agent.source === source), [pi.subagents, source]);
+  const runsByRole = useMemo(() => {
+    const map = Object.fromEntries(piRoles.map(role => [role, [] as PiSubagent[]])) as Record<PiRole, PiSubagent[]>;
+    for (const run of sourceRuns) {
+      const role = piRoleOf(run.type);
+      if (role) map[role].push(run);
+    }
+    return map;
+  }, [sourceRuns]);
+  const rosterByRole = useMemo(() => {
+    const map = Object.fromEntries(piRoles.map(role => [role, [] as PiAgent[]])) as Record<PiRole, PiAgent[]>;
+    for (const agent of roster) {
+      const role = piRoleOf(agent.type);
+      if (role) map[role].push(agent);
+    }
+    return map;
+  }, [roster]);
+  const otherRoster = useMemo(() => roster.filter(agent => !piRoleOf(agent.type)), [roster]);
   async function runControl(action: 'continue' | 'stop' | 'restart') {
     setContinuing(true);
     try {
@@ -217,9 +339,15 @@ function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reloa
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.stop.enabled || continuing} title={pi.controls.stop.reason ?? undefined} onClick={() => runControl('stop')}>Остановить</button>
         </div>}
       </div>
-      <div className="relative min-h-[400px] flex-1">
-        {agents.length ? <ReactFlow key={`${task.id}:${tab}`} nodes={nodes} edges={edges} nodeTypes={nodeTypes} fitView minZoom={.25} maxZoom={1.5} nodesDraggable={false} nodesConnectable={false} colorMode="dark"><Background color="#1c2940" gap={24}/><Controls/></ReactFlow>
-          : <div className="flex h-full min-h-[400px] items-center justify-center text-center text-slate-500"><div><Circle size={32} className="mx-auto mb-3 opacity-60"/><p className="text-xs">Нет данных</p></div></div>}
+      <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
+        <PiV2Tree runsByRole={runsByRole} rosterByRole={rosterByRole} source={source}/>
+        <section className="border-t border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-1 pt-3">
+            <h2 className="text-[10px] uppercase tracking-widest text-indigo-400">История запусков · {source === 'server' ? 'Server' : 'Unity Worker'}</h2>
+            {otherRoster.length > 0 && <span className="text-[10px] text-slate-500">Другие активные: {otherRoster.map(agent => agent.type || agent.id).join(', ')}</span>}
+          </div>
+          <PiRunHistory runs={sourceRuns} source={source}/>
+        </section>
       </div>
     </div>
     <aside className="scrollbar min-h-0 overflow-y-auto bg-[#0d1524] p-5">
