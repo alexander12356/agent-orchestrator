@@ -468,6 +468,63 @@ def make_gitfile_portable(path: Path) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+WINDOWS_GIT_FALLBACKS = (
+    "/mnt/c/Program Files/Git/cmd/git.exe",
+    "/mnt/c/Program Files (x86)/Git/cmd/git.exe",
+)
+
+
+def windows_style_path(text: str) -> bool:
+    """Whether Git reported a drive-letter path such as ``D:/work/pi-task-1``."""
+    drive = PureWindowsPath(text).drive
+    return len(drive) == 2 and drive[0].isalpha() and drive[1] == ":"
+
+
+def same_worktree_path(location: str, path: Path) -> bool:
+    """Whether a ``git worktree list`` location denotes the expected local path.
+
+    Windows Git prints ``D:/...`` locations, which a WSL (POSIX) host would read
+    as a relative name and never match. A drive-letter location is therefore
+    compared through ``windows_path`` instead of ``Path.resolve()``. A location
+    that does not convert to exactly the expected path stays a mismatch, so a
+    foreign worktree is never adopted by the cleanup.
+    """
+    if not windows_style_path(location):
+        return Path(location).resolve() == path
+    if os.name == "nt":
+        with suppress(OSError):
+            if Path(location).resolve() == path:
+                return True
+    expected = windows_path(path)
+    return windows_style_path(expected) and (
+        PureWindowsPath(location).as_posix().casefold() == PureWindowsPath(expected).as_posix().casefold()
+    )
+
+
+def windows_git_executable() -> str | None:
+    """Windows Git for a worktree registered by Windows Git under WSL.
+
+    Only valid once ``git worktree list`` confirmed a drive-letter location for
+    the task worktree: the WSL Git cannot read such a gitdir backlink. ``None``
+    means Windows Git is unavailable and the caller has to fail closed rather
+    than fall back to the WSL Git.
+    """
+    if os.name == "nt":
+        return shutil.which("git")
+    found = shutil.which("git.exe")
+    if found:
+        return found
+    for candidate in WINDOWS_GIT_FALLBACKS:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def cleanup_needs_windows_git(windows_style: bool) -> bool:
+    """A confirmed Windows-registered worktree needs Windows Git on a WSL worker."""
+    return windows_style and os.name != "nt"
+
+
 def rate_limited_line(text: str) -> bool:
     """Whether an output line reports a spent subscription limit.
 
@@ -1181,49 +1238,100 @@ class UnityWorker:
             raise RuntimeError("Задача ещё выполняется")
 
         branch_ref = f"refs/heads/{branch}"
-        worktrees = await self.checked(["git", "worktree", "list", "--porcelain", "-z"], self.repo)
-        registered = False
-        for record in worktrees.split("\0\0"):
-            location, _, details = record.partition("\0")
-            if not location.startswith("worktree "):
-                continue
-            same_path = Path(location.removeprefix("worktree ")).resolve() == path
-            same_branch = f"branch {branch_ref}" in details.split("\0")
-            if same_path:
-                if not same_branch:
-                    raise ValueError("Ветка worktree не соответствует задаче")
-                registered = True
-            elif same_branch:
-                raise ValueError("Ветка задачи используется в другом worktree")
+        registered, git = await self.cleanup_git(path, branch_ref)
+
+        def git_path(target: Path) -> str:
+            # Windows Git receives drive-letter paths; the host Git keeps host paths.
+            return windows_path(target) if git[0] != "git" else str(target)
+
         if path.exists():
             if not registered:
                 raise ValueError("Каталог задачи не зарегистрирован как Git worktree")
-            status = await self.checked(["git", "status", "--porcelain", "--untracked-files=all"], path)
+            if git[0] != "git":
+                # Prove the Windows Git really opened this checkout before its
+                # clean status is trusted and --force removal runs.
+                toplevel = (await self.checked([*git, "rev-parse", "--show-toplevel"], path)).strip()
+                if not same_worktree_path(toplevel, path):
+                    raise RuntimeError("Windows Git не видит ожидаемый worktree; очистка остановлена")
+            status = await self.checked([*git, "status", "--porcelain", "--untracked-files=all"], path)
             if status:
                 raise RuntimeError("В worktree есть незакоммиченные изменения; очистите вручную на хосте воркера")
 
-        local_code, local_head = await self.execute(["git", "rev-parse", "--verify", "--quiet", branch_ref], self.repo)
+        local_code, local_head = await self.execute([*git, "rev-parse", "--verify", "--quiet", branch_ref], self.repo)
         if local_code not in (0, 1):
             raise RuntimeError(f"Не удалось проверить локальную ветку {branch}")
         merged_head = message.get("head_sha") or local_head.strip()
         if not local_code and local_head.strip() != merged_head:
             raise RuntimeError(f"Локальная ветка {branch} изменилась после merge")
-        remote_head = await self.checked(["git", "ls-remote", "--heads", "origin", branch_ref], self.repo)
+        remote_head = await self.checked([*git, "ls-remote", "--heads", "origin", branch_ref], self.repo)
         if remote_head:
             if remote_head.split()[0] != merged_head:
                 raise RuntimeError(f"Удалённая ветка {branch} отличается от влитой")
             await self.checked(
-                ["git", "push", f"--force-with-lease={branch_ref}:{merged_head}", "origin", "--delete", branch],
+                [*git, "push", f"--force-with-lease={branch_ref}:{merged_head}", "origin", "--delete", branch],
                 self.repo,
             )
         if registered:
-            await self.checked(["git", "worktree", "remove", "--force", str(path)], self.repo)
+            await self.checked([*git, "worktree", "remove", "--force", git_path(path)], self.repo)
         if not local_code:
-            await self.checked(["git", "branch", "-D", branch], self.repo)
+            await self.checked([*git, "branch", "-D", branch], self.repo)
         if pi:
             self.cleanup_pi_journals(task_id)
         else:
             (self.worktrees / f".task-{task_id}-publication.json").unlink(missing_ok=True)
+
+    async def worktree_records(self, git: list[str]) -> list[tuple[str, list[str]]]:
+        output = await self.checked([*git, "worktree", "list", "--porcelain", "-z"], self.repo)
+        records = []
+        for record in output.split("\0\0"):
+            location, _, details = record.partition("\0")
+            if location.startswith("worktree "):
+                records.append((location.removeprefix("worktree "), details.split("\0")))
+        return records
+
+    @staticmethod
+    def match_task_worktree(records: list[tuple[str, list[str]]], path: Path,
+                            branch_ref: str) -> tuple[bool, bool]:
+        """Apply the path/branch guards and report whether the match is Windows-style."""
+        registered = windows_style = False
+        for location, details in records:
+            same_branch = f"branch {branch_ref}" in details
+            if same_worktree_path(location, path):
+                if not same_branch:
+                    raise ValueError("Ветка worktree не соответствует задаче")
+                registered, windows_style = True, windows_style_path(location)
+            elif same_branch:
+                raise ValueError("Ветка задачи используется в другом worktree")
+        return registered, windows_style
+
+    async def cleanup_git(self, path: Path, branch_ref: str) -> tuple[bool, list[str]]:
+        """Pick the Git that owns the registered worktree and re-verify it there.
+
+        A worktree registered by Windows Git carries a drive-letter gitdir
+        backlink that the WSL Git cannot read, so such a worktree is cleaned up by
+        Windows Git for the whole git conversation. The switch is selected only by
+        a drive-letter location that resolves to the task worktree; every
+        path/branch guard is then re-checked with the selected Git, and a missing
+        Windows Git fails closed instead of falling back to the WSL Git.
+        """
+        records = await self.worktree_records(["git"])
+        windows_style = any(
+            windows_style_path(location) and same_worktree_path(location, path) for location, _ in records
+        )
+        if not cleanup_needs_windows_git(windows_style):
+            registered, _ = self.match_task_worktree(records, path, branch_ref)
+            return registered, ["git"]
+        executable = windows_git_executable()
+        if not executable:
+            raise RuntimeError(
+                "Worktree зарегистрирован Windows Git, а Windows Git в WSL недоступен; "
+                "очистка остановлена, чтобы не оставить worktree и ветку"
+            )
+        git = [executable]
+        registered, _ = self.match_task_worktree(await self.worktree_records(git), path, branch_ref)
+        if not registered:
+            raise ValueError("Windows Git не видит worktree задачи")
+        return registered, git
 
     async def check_pi_origin(self, path: Path, guard: dict) -> None:
         for flags in (["--all"], ["--push", "--all"]):

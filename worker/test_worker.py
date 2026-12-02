@@ -6,7 +6,7 @@ import os
 import signal
 import subprocess
 import sys
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -210,6 +210,118 @@ def test_pi_cleanup_deletes_stale_local_branch_so_the_task_can_be_rerun(tmp_path
     # A fresh Pi run must be able to create the same branch/worktree again.
     git("worktree", "add", "-b", branch, str(path))
     assert path.exists()
+
+
+def windows_registered_pi_worktree(tmp_path):
+    """Temporary repo whose Pi worktree is registered by the host Git (Windows Git)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    origin = tmp_path / "origin.git"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
+
+    git("init", "--bare", str(origin))
+    git("init", "-b", "main")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", str(origin))
+    worker = make_worker(tmp_path)
+    worker.repo = repo
+    branch = "Agent-Orchestrator/task-23"
+    path = worker.worktrees / "pi-task-23"
+    git("worktree", "add", "-b", branch, str(path))
+    git("push", "origin", branch)
+    runs = worker.worktrees / ".pi-runs"
+    runs.mkdir(parents=True)
+    journal = runs / "run-a.json"
+    journal.write_text(json.dumps({"task_id": 23, "run_id": "run-a"}), encoding="utf-8")
+    message = {"type": "CLEANUP_WORKTREE", "pi": True, "task_id": 23, "branch_name": branch,
+               "worktree_path": str(path), "head_sha": git("rev-parse", branch)}
+    return SimpleNamespace(worker=worker, git=git, message=message, path=path, journal=journal,
+                           registered=lambda: any(
+                               module.same_worktree_path(line.removeprefix("worktree "), path)
+                               for line in git("worktree", "list", "--porcelain").splitlines()
+                               if line.startswith("worktree ")
+                           ))
+
+
+def test_windows_git_location_matches_the_wsl_path_of_the_same_worktree():
+    path = PurePosixPath("/mnt/d/projects/app/worktrees/pi-task-82")
+    # Windows Git prints the backlink location with a drive letter; WSL Path reads
+    # it as a relative name, so the comparison has to go through windows_path.
+    assert module.same_worktree_path("D:/projects/app/worktrees/pi-task-82", path)
+    assert module.same_worktree_path("d:/Projects/App/worktrees/pi-task-82", path)
+    assert not module.same_worktree_path("D:/projects/app/worktrees/pi-task-81", path)
+    assert not module.same_worktree_path("D:/elsewhere/pi-task-82", path)
+    assert not module.same_worktree_path("relative/pi-task-82", path)
+    assert not module.same_worktree_path("/mnt/d/projects/app/worktrees/pi-task-82", PurePosixPath("/mnt/e/other"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Needs a drive-letter worktree registration from Windows Git")
+def test_pi_cleanup_uses_windows_git_for_a_registered_windows_worktree(tmp_path, monkeypatch):
+    setup = windows_registered_pi_worktree(tmp_path)
+    location = next(
+        line.removeprefix("worktree ") for line in setup.git("worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ") and line.endswith("pi-task-23")
+    )
+    assert module.windows_style_path(location)  # the D:/... backlink WSL Git cannot read
+    # Simulate the WSL worker: its own Git has to be replaced by the Windows Git
+    # that registered the worktree, for the whole cleanup conversation.
+    monkeypatch.setattr(module, "cleanup_needs_windows_git", lambda windows_style: windows_style)
+    commands = []
+    execute = setup.worker.execute
+
+    async def recording(command, cwd=None, **kwargs):
+        commands.append(command)
+        return await execute(command, cwd, **kwargs)
+
+    monkeypatch.setattr(setup.worker, "execute", recording)
+
+    asyncio.run(setup.worker.cleanup(setup.message))
+
+    windows_git = module.windows_git_executable()
+    assert windows_git
+    # Only the discovery of the registration uses the host Git; everything that
+    # reads or removes the worktree goes through the Windows Git that owns it.
+    assert commands[0] == ["git", "worktree", "list", "--porcelain", "-z"]
+    assert all(command[0] == windows_git for command in commands[1:])
+    assert [command[1] for command in commands[1:]] == [
+        "worktree", "rev-parse", "status", "rev-parse", "ls-remote", "push", "worktree", "branch",
+    ]
+    assert not setup.path.exists()
+    assert not setup.git("branch", "--list", setup.message["branch_name"])
+    assert not setup.git("ls-remote", "--heads", "origin", setup.message["branch_name"])
+    assert not setup.journal.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Needs a drive-letter worktree registration from Windows Git")
+def test_pi_cleanup_refuses_dirty_registered_windows_worktree(tmp_path, monkeypatch):
+    setup = windows_registered_pi_worktree(tmp_path)
+    (setup.path / "draft.txt").write_text("dirty", encoding="utf-8")
+    monkeypatch.setattr(module, "cleanup_needs_windows_git", lambda windows_style: windows_style)
+
+    with pytest.raises(RuntimeError, match="незакоммиченные изменения"):
+        asyncio.run(setup.worker.cleanup(setup.message))
+
+    assert setup.path.exists()
+    assert (setup.path / "draft.txt").exists()
+    assert setup.journal.exists()
+    assert setup.registered()
+    assert setup.git("ls-remote", "--heads", "origin", setup.message["branch_name"])
+
+
+def test_pi_cleanup_fails_closed_without_windows_git(tmp_path, monkeypatch):
+    setup = windows_registered_pi_worktree(tmp_path)
+    monkeypatch.setattr(module, "cleanup_needs_windows_git", lambda windows_style: True)
+    monkeypatch.setattr(module, "windows_git_executable", lambda: None)
+
+    with pytest.raises(RuntimeError, match="Windows Git"):
+        asyncio.run(setup.worker.cleanup(setup.message))
+
+    assert setup.path.exists()
+    assert setup.journal.exists()
+    assert setup.registered()
+    assert setup.git("ls-remote", "--heads", "origin", setup.message["branch_name"])
 
 
 def test_cleanup_pi_journals_ignores_broken_json(tmp_path):
