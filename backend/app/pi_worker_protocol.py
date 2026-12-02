@@ -20,6 +20,35 @@ CLEANED = "WORKTREE_CLEANED"
 CLEANUP_FAILED = "WORKTREE_CLEANUP_FAILED"
 MAX_CLEANUP_ERROR_LEN = 500
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_ANSI = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_URL_USERINFO = re.compile(r"://[^/\s:]+:[^/\s@]+@")
+_TOKEN_PARAM = re.compile(r"(?i)(^|[^A-Za-z0-9])((?:access_)?token=)[^&]*")
+_X_ACCESS = re.compile(r"(?i)\bx-access-token:\S+")
+_BEARER = re.compile(r"(?i)\bBearer\s+\S+")
+_GITHUB_TOKEN = re.compile(r"\b(?:ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+)")
+
+
+def sanitize_worker_text(value, limit=500) -> str:
+    """Bound a worker diagnostic for the wire, the UI and logs.
+
+    Strips ANSI and other control characters, redacts obvious credentials, and
+    truncates. Tab and newline become spaces so a multi-line dump stays one line.
+    """
+    text = _ANSI.sub("", str(value))
+    text = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    text = _CONTROLS.sub("", text)
+    text = _URL_USERINFO.sub("://[redacted]@", text)
+    text = _TOKEN_PARAM.sub(lambda match: f"{match.group(1)}{match.group(2)}[redacted]", text)
+    text = _X_ACCESS.sub("x-access-token:[redacted]", text)
+    text = _BEARER.sub("Bearer [redacted]", text)
+    text = _GITHUB_TOKEN.sub("[redacted]", text)
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "\u2026"
+    return text[:limit - 1].rstrip() + "\u2026"
 TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|feat/task-\d+)")
 
 # Additive v2 worker capabilities. The Worker advertises the ones it implements

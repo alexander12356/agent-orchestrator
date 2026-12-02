@@ -144,12 +144,15 @@ class PiWorkerTransport:
         if pending and pending.socket is socket:
             self.active_agents.pop(pending.ids["run_id"], None)
             self.progress.pop(pending.ids["run_id"], None)
-            # A disconnect does not prove the Worker stopped. Keep the slot
-            # reserved until a terminal is durably confirmed or the operator
-            # reconciles the run; never re-dispatch on this disconnect alone.
+            # A disconnect does not prove the Worker stopped. Mark the attempt
+            # abandoned so active() is false. If no terminal arrived, also drop
+            # the slot: otherwise attach() and _dispatch_ready stay false forever
+            # and a later retry silently stalls. A terminal that already arrived
+            # stays reserved until it is durable or the operator releases it.
             self._mark_abandoned(pending)
             if pending.message is None:
                 pending.terminal.set()  # Wake the waiter now, not after the timeout.
+                self._release(pending)
 
     def receive(self, socket, message) -> None:
         pending = self.pending
@@ -221,7 +224,14 @@ class PiWorkerTransport:
                     return
             else:
                 reason = message.get("reason")
-                if reason is not None and (type(reason) is not str or reason not in WORKER_FAILURE_REASONS):
+                if reason is not None and type(reason) is not str:
+                    return
+                # An ordinary failure with an unfamiliar reason is still a failure.
+                # Normalize it; do not drop the terminal. Checkpoint statuses keep
+                # the strict reason check below.
+                if status == "failed" and isinstance(reason, str) and reason not in WORKER_FAILURE_REASONS:
+                    message = {**message, "reason": "unknown"}
+                elif reason is not None and reason not in WORKER_FAILURE_REASONS:
                     return
                 if status == "completed":
                     if not isinstance(message.get("sha"), str) or not SHA.fullmatch(message["sha"]):
@@ -318,6 +328,18 @@ class PiWorkerTransport:
             return True
         return False
 
+    def release_settled(self, run_id: str) -> bool:
+        """Drop a same-run slot only after its result future has settled.
+
+        ``abandoned`` does not prove the worker stopped, and a terminal message
+        is not durable until ``result`` is done. Another run's slot is never touched.
+        """
+        pending = self.pending
+        if pending is None or pending.ids.get("run_id") != run_id or not pending.result.done():
+            return False
+        self._release(pending)
+        return True
+
     def _settle_terminal(self, pending: Pending, message: dict[str, Any]) -> None:
         pending.message = message
         self._settled = pending.ids
@@ -412,10 +434,12 @@ class PiWorkerTransport:
             if pending.result.done():
                 self.pending = None
             else:
-                # Timeout/cancellation doesn't stop the remote job. Keep the slot
-                # reserved until terminal response or actual disconnect. A late
-                # terminal is settled through the same durable callback.
                 self._mark_abandoned(pending)
+                if pending.message is None:
+                    # Timeout or cancel with no terminal must not pin the slot
+                    # while the socket is still up; that blocks every other task.
+                    # A terminal that was not durably stored keeps the slot.
+                    self._release(pending)
 
     def _release(self, pending: Pending) -> None:
         if self.pending is pending:

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -11,6 +12,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import traceback
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
@@ -30,8 +32,8 @@ from backend.app.pi_worker_protocol import (
     PI_UNITY_STOP as PI_STOP, STOP_CHECKPOINTED as PI_STOP_CHECKPOINTED,
     STOPPED_CHECKPOINTED as PI_STOPPED_CHECKPOINTED,
     SUBPROTOCOL as PI_SUBPROTOCOL, TIMEOUT_CHECKPOINTED as PI_TIMEOUT_CHECKPOINTED,
-    VERSION as PI_VERSION, correlation, github_repository, valid_assignment, valid_cleanup, valid_id,
-    valid_safe_link, valid_stop, valid_stopped_result,
+    VERSION as PI_VERSION, correlation, github_repository, sanitize_worker_text, valid_assignment,
+    valid_cleanup, valid_id, valid_safe_link, valid_stop, valid_stopped_result,
 )
 from pi_adapter import PiConfig, PiError, run_pi, valid_pi_session_id
 from backend.app.progress import progress_prompt
@@ -56,6 +58,41 @@ PR_DETAILS_CONTRACT = (
     '"before": string, "after": string, "validation": string[], "review_focus": string[]}'
 )
 PI_FAILURE_REASONS = frozenset({"timeout", "provider", "aborted", "unknown"})
+PI_PHASE_ERROR_LIMIT = 500
+log = logging.getLogger(__name__)
+
+
+def configure_worker_logging() -> None:
+    """Send worker logs to stderr so a nohup redirect captures them.
+
+    The daemon is started with stdout/stderr redirected and no logging config,
+    so an unconfigured logger would drop the traceback. Idempotent.
+    """
+    if log.handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+def pi_phase_failure_error(phase: str, exc: BaseException, limit: int = PI_PHASE_ERROR_LIMIT) -> str:
+    """Bounded wire summary. The reason code stays sanitized; this carries the cause."""
+    return sanitize_worker_text(
+        f"Pi Unity phase failed: {phase}: {type(exc).__name__}: {exc}", limit,
+    )
+
+
+def log_pi_phase_failure(kind: str, phase: str, run_id: str, exc: BaseException) -> None:
+    """ERROR log of frames and a sanitized message. Raw subprocess output stays out."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    locations = ", ".join(f"{frame.filename}:{frame.lineno}" for frame in frames[-8:]) or "none"
+    log.error(
+        "Pi Unity %s failed phase=%s run_id=%s type=%s frames=%s error=%s",
+        kind, phase, run_id, type(exc).__name__, locations,
+        sanitize_worker_text(f"{type(exc).__name__}: {exc}"),
+    )
 
 
 def pi_failure_reason(*, result=None, exc=None) -> str:
@@ -2384,14 +2421,15 @@ class UnityWorker:
                        "unity": "Unity batchmode completed successfully.",
                        "checkpoint": checkpoint}
         except Exception as exc:
-            # Don't expose local Pi/Git diagnostics (which can contain credentials).
-            # A Stop or timeout terminal already left the socket; do not send another.
+            # Reason stays in the sanitized set. The error string and the log carry
+            # only a redacted summary; raw subprocess output is not written out.
+            log_pi_phase_failure("assignment", phase, run_id, exc)
             if sent.get("terminal"):
                 return
             if failure_reason == "unknown":
                 failure_reason = pi_failure_reason(exc=exc)
             outcome = {"status": "uncertain" if phase == "push" else "failed",
-                       "error": f"Pi Unity phase failed: {phase}",
+                       "error": pi_phase_failure_error(phase, exc),
                        "reason": sanitize_pi_failure_reason(failure_reason)}
             if phase == "push":
                 outcome["sha"] = sha
@@ -2728,12 +2766,13 @@ class UnityWorker:
                        "unity": "Unity batchmode completed successfully.",
                        "checkpoint": checkpoint}
         except Exception as exc:
+            log_pi_phase_failure("resume", phase, run_id, exc)
             if sent.get("terminal"):
                 return
             if failure_reason == "unknown":
                 failure_reason = pi_failure_reason(exc=exc)
             outcome = {"status": "uncertain" if phase == "push" else "failed",
-                       "error": f"Pi Unity phase failed: {phase}",
+                       "error": pi_phase_failure_error(phase, exc),
                        "reason": sanitize_pi_failure_reason(failure_reason)}
             if phase == "push":
                 outcome["sha"] = sha
@@ -2902,6 +2941,7 @@ class UnityWorker:
 
 
 def main() -> None:
+    configure_worker_logging()
     parser = argparse.ArgumentParser(description="Локальный Unity Worker")
     parser.add_argument("--server", default=os.getenv("ORCHESTRATOR_WS", "ws://localhost:8000/ws/worker"))
     parser.add_argument("--token", default=os.getenv("ORCHESTRATOR_WORKER_TOKEN", "change-me-worker-token"))

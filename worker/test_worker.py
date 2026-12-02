@@ -17,6 +17,30 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def test_pi_phase_failure_error_includes_exception_and_stays_bounded():
+    text = module.pi_phase_failure_error('prepare', RuntimeError('Pi worktree is dirty; reconcile before continuing'))
+    assert text.startswith('Pi Unity phase failed: prepare: RuntimeError: Pi worktree is dirty')
+    assert len(text) <= 500
+    huge = module.pi_phase_failure_error('prepare', RuntimeError('x' * 800))
+    assert len(huge) == 500
+    assert huge.startswith('Pi Unity phase failed: prepare: RuntimeError:')
+
+
+def test_pi_phase_failure_log_sanitizes_frames_on_stderr(capsys):
+    secret = 'ghp_SENTINELTOKEN'
+    module.configure_worker_logging()
+    try:
+        raise RuntimeError(f'dirty\n\x1b[31mtoken={secret} https://user:{secret}@github.com/x\x07')
+    except RuntimeError as exc:
+        text = module.pi_phase_failure_error('prepare', exc)
+        module.log_pi_phase_failure('assignment', 'prepare', 'a' * 32, exc)
+    err = capsys.readouterr().err
+    assert secret not in text and secret not in err
+    assert '\x1b' not in text and '\x1b' not in err
+    assert 'RuntimeError' in err and 'prepare' in err and '.py:' in err
+    assert 'Pi Unity assignment failed' in err
+
+
 def test_parse_structured_usage():
     result = module.extract_usage('{"usage":{"input_tokens":20,"output_tokens":5}}')
     assert result['input_tokens'] == 20
@@ -1654,7 +1678,8 @@ def test_pi_assign_stops_before_commit_on_untracked_tracker_export(tmp_path, mon
         result = worker.send.call_args.args[0]
         assert result["type"] == "PI_UNITY_RESULT"
         assert result["status"] == "failed"
-        assert result["error"] == "Pi Unity phase failed: commit"
+        assert result["error"].startswith("Pi Unity phase failed: commit: PiPathPolicyError:")
+        assert len(result["error"]) <= 500
         assert all(argv[:2] not in (["git", "add"], ["git", "commit"], ["git", "push"])
                    for argv in commands)
         assert (path / "00_yougile_chat.md").read_text(encoding="utf-8") == "tracker chat"
@@ -2810,7 +2835,9 @@ def test_pi_resume_invalid_question_payload_fails_before_unity(tmp_path, monkeyp
         result = worker.send.call_args.args[0]
         assert result['type'] == 'PI_UNITY_RESULT'
         assert result['status'] == 'failed'
-        assert result['error'] == 'Pi Unity phase failed: pi'
+        assert result['error'].startswith('Pi Unity phase failed: pi: RuntimeError:')
+        assert 'invalid blocking-question' in result['error']
+        assert len(result['error']) <= 500
         worker.execute.assert_not_awaited()
         worker.commit_pi_worktree.assert_not_awaited()
         journal = json.loads((worker.worktrees / '.pi-runs' / f'{run_id}.json').read_text(encoding='utf-8'))

@@ -21,7 +21,7 @@ from app.main import dispatcher
 from app.pi_worker_protocol import (
     ACK, PI_UNITY_STOP, QUESTION, RESULT, ROSTER, STOPPED_CHECKPOINTED, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation,
 )
-from app.pi_worker_transport import PiWorkerUncertain, pi_worker_transport
+from app.pi_worker_transport import PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 
 REPO = "https://github.com/Owner/Unity.git"
 MAIN, FIRST, SECOND = (letter * 40 for letter in "abc")
@@ -280,7 +280,7 @@ def test_disconnect_holds_and_present_remote_head_does_not_retry(client, harness
     assert held["pi"]["run_id"] == assignment["run_id"]
     assert held["pr_url"] is None and not harness.posts
     assert not held["pi"]["worker_agents"] and not held["pi"]["server_agents"]
-    assert pi_worker_transport.pending is not None
+    assert pi_worker_transport.pending is None
     wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
     resume = f"/api/tasks/{task['id']}/pi/resume"
     assert client.post(resume, json={}).status_code == 409
@@ -618,7 +618,9 @@ def test_v2_worker_failure_reason_reaches_operator_without_secrets(client, harne
     assert "pi" not in held["hold_reason"]
     assert held["pi"]["held_from"] == "submitted"
     assert held["pi"]["worker_failure_reason"] == "timeout"
-    assert "phase failed" not in json.dumps(held["pi"])
+    assert held["pi"]["worker_error"] == "Pi Unity phase failed: pi"
+    public = {key: value for key, value in held["pi"].items() if key != "worker_error"}
+    assert "phase failed" not in json.dumps(public)
 
 
 def test_v2_view_held_from_and_failure_reason_are_null_while_running(client, harness):
@@ -2876,3 +2878,212 @@ def test_v2_stop_resume_timeout_offers_one_timeout_continue(client, harness):
     assert exhausted_state.get("held_from") == "submitted"
     assert "worker_checkpoint_kind" not in exhausted_state
     assert "worker_timeout_checkpointed" not in exhausted_state
+
+
+def test_sanitize_worker_text_redacts_token_forms():
+    from app.pi_worker_protocol import sanitize_worker_text
+    assert sanitize_worker_text("access_token=SECRET") == "access_token=[redacted]"
+    assert sanitize_worker_text("X_token=SECRET") == "X_token=[redacted]"
+    assert "SECRET" not in sanitize_worker_text("?a=1&token=SECRET&b=2")
+    assert sanitize_worker_text("?a=1&token=SECRET&b=2") == "?a=1&token=[redacted]&b=2"
+    assert "def" not in sanitize_worker_text("token=abc def")
+
+
+def test_uncertain_terminal_persists_sanitized_worker_error(client, harness):
+    task = create(client)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+    state.update(run_id="1" * 32, request_id="2" * 32)
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='submitted', state=? WHERE task_id=?",
+                     (json.dumps(state), task["id"]))
+        pi_route.pi_workflow._apply_worker_terminal(
+            conn, task["id"], state,
+            {"status": "uncertain", "error": "push failed token=SECRET"},
+            {"run_id": state["run_id"], "request_id": state["request_id"]}, None)
+    _, saved = pi_row(task["id"])
+    assert saved["worker_error"] == "push failed token=[redacted]"
+    assert "SECRET" not in saved["worker_error"]
+
+
+def test_resume_refusal_is_logged(client, harness, caplog):
+    task = create(client)
+    with caplog.at_level("WARNING"):
+        result = client.post(f"/api/tasks/{task['id']}/pi/resume", json={"retry_worker": True})
+    assert result.status_code == 409
+    assert "Pi resume refused" in caplog.text
+    assert f"task_id={task['id']}" in caplog.text
+    assert result.json()["detail"] in caplog.text
+
+
+def test_retry_worker_drops_stale_failure_and_logs_unreleased_slot(client, harness, monkeypatch, caplog):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        run_id = "1" * 32
+        with connect() as conn:
+            state = legacy_v2_retry_state(run_id)
+            state["worker_failure_reason"] = "unknown"
+            state["worker_error"] = "Pi Unity phase failed: prepare: RuntimeError: Pi worktree is dirty"
+            state["worker_timeout_resume"] = True
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?",
+                         (json.dumps(state), task["id"]))
+        other = object()
+        pi_worker_transport.socket = other
+        pi_worker_transport.guarded = True
+        pi_worker_transport.pending = SimpleNamespace(
+            socket=other,
+            ids={"run_id": "9" * 32, "request_id": "8" * 32},
+            abandoned=False,
+            message=None,
+            result=SimpleNamespace(done=lambda: False),
+        )
+        with caplog.at_level("INFO"):
+            result = client.post(f"/api/tasks/{task['id']}/pi/resume",
+                                 json={"run_id": run_id, "retry_worker": True})
+        assert result.status_code == 202, result.text
+        assert pi_worker_transport.pending.ids["run_id"] == "9" * 32
+        assert "worker slot not released" in caplog.text
+        assert f"task_id={task['id']}" in caplog.text
+        succeeded = [record.message for record in caplog.records if record.message.startswith("Pi resume succeeded")]
+        assert succeeded == [f"Pi resume succeeded task_id={task['id']} old_run_id={run_id}"]
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    phase_name, saved = pi_row(task["id"])
+    assert phase_name == "dispatch"
+    assert "worker_failure_reason" not in saved
+    assert "worker_error" not in saved
+    assert "worker_timeout_resume" not in saved
+    assert "durable_reserve" not in saved
+    assert "request_id" not in saved
+    assert pi_route.pi_workflow._dispatch_block_reason(task["id"], saved) == "pending occupied"
+
+
+def test_retry_does_not_drop_a_live_same_run_slot(client, harness):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        task = create(client)
+        run_id = "1" * 32
+        with connect() as conn:
+            conn.execute("UPDATE pi_tasks SET phase='operator', state=? WHERE task_id=?",
+                         (json.dumps(legacy_v2_retry_state(run_id)), task["id"]))
+        pending = SimpleNamespace(
+            socket=object(),
+            ids={"run_id": run_id, "request_id": "2" * 32},
+            abandoned=False,
+            message=None,
+            result=SimpleNamespace(done=lambda: False),
+        )
+        pi_worker_transport.pending = pending
+        result = client.post(f"/api/tasks/{task['id']}/pi/resume",
+                             json={"run_id": run_id, "retry_worker": True})
+        assert result.status_code == 409, result.text
+        assert pi_worker_transport.pending is pending
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+
+
+def test_release_settled_keeps_undurable_and_other_run_slots():
+    run_id = "1" * 32
+    undurable = SimpleNamespace(
+        ids={"run_id": run_id, "request_id": "2" * 32},
+        abandoned=True,
+        message={"status": "failed", "error": "not durable"},
+        result=SimpleNamespace(done=lambda: False),
+    )
+    pi_worker_transport.pending = undurable
+    assert pi_worker_transport.release_settled(run_id) is False
+    assert pi_worker_transport.pending is undurable
+    undurable.result = SimpleNamespace(done=lambda: True)
+    assert pi_worker_transport.release_settled("9" * 32) is False
+    assert pi_worker_transport.pending is undurable
+    assert pi_worker_transport.release_settled(run_id) is True
+    assert pi_worker_transport.pending is None
+
+
+DIRTY_SECRET = "ghp_SENTINELTOKEN"
+DIRTY_ERROR = (
+    "Pi Unity phase failed: prepare: RuntimeError: Pi worktree is dirty\n"
+    f"\x1b[31mtoken={DIRTY_SECRET} https://user:{DIRTY_SECRET}@github.com/owner/unity\x07"
+)
+
+
+@pytest.mark.parametrize("reason", [None, "duration", "unknown"])
+def test_failed_terminal_notifies_sanitized_worker_error(client, harness, monkeypatch, caplog, reason):
+    task = create(client)
+    notes = []
+    monkeypatch.setattr(
+        pi_route.pi_workflow, "queue_notification",
+        lambda task_id, event, **kwargs: notes.append((task_id, event, kwargs)),
+    )
+    phase(client, task, "dispatch")
+    payload = {"type": "PI_UNITY_RESULT", "status": "failed", "error": DIRTY_ERROR}
+    if reason is not None:
+        payload["reason"] = reason
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        with caplog.at_level("WARNING"):
+            worker.send_json({**correlation(assignment), **payload})
+            held = phase(client, task, "operator")
+    assert held["pi"]["worker_failure_reason"] == "unknown"
+    assert "Pi worktree is dirty" in held["pi"]["worker_error"]
+    assert DIRTY_SECRET not in held["pi"]["worker_error"]
+    assert "\x1b" not in held["pi"]["worker_error"]
+    assert DIRTY_SECRET not in caplog.text
+    assert "Pi worker failed" in caplog.text
+    assert notes and notes[0][1] == "operator"
+    assert DIRTY_SECRET not in notes[0][2]["reason"]
+    assert "Pi worktree is dirty" in notes[0][2]["reason"]
+
+
+def test_dispatch_fallbacks_persist_sanitized_dispatch_error(client, harness, monkeypatch):
+    task = create(client)
+    phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+
+    async def unavailable(**kwargs):
+        raise PiWorkerUnavailable("No idle worker token=sentinel-secret")
+
+    monkeypatch.setattr(pi_worker_transport, "run", unavailable)
+    asyncio.run(pi_route.pi_workflow.dispatch_v2(
+        {"id": task["id"], "branch_name": task["branch_name"]}, dict(state)))
+    phase_name, saved = pi_row(task["id"])
+    assert phase_name == "dispatch"
+    assert "sentinel-secret" not in saved["dispatch_error"]
+    assert "token=[redacted]" in saved["dispatch_error"]
+
+    async def exploded(**kwargs):
+        raise RuntimeError("hold failed token=sentinel-secret")
+
+    monkeypatch.setattr(pi_worker_transport, "run", exploded)
+    asyncio.run(pi_route.pi_workflow.dispatch_v2(
+        {"id": task["id"], "branch_name": task["branch_name"]}, dict(saved)))
+    phase_name, held = pi_row(task["id"])
+    assert phase_name == "operator"
+    assert held.get("held_from") == "submitted"
+    assert "sentinel-secret" not in held["dispatch_error"]
+    assert "token=[redacted]" in held["dispatch_error"]
+
+
+def test_dropped_connection_does_not_block_a_new_dispatch():
+    async def scenario():
+        socket = AsyncMock()
+        assert pi_worker_transport.attach(socket, guarded=True)
+        call = dict(run_id="a" * 32, task_id=1, branch_name="Agent-Orchestrator/task-1",
+                    approved_plan="plan", review_notes="")
+        task = asyncio.create_task(pi_worker_transport.run(**call, timeout=5))
+        await asyncio.sleep(0)
+        pi_worker_transport.detach(socket)
+        with pytest.raises(PiWorkerUncertain):
+            await task
+        assert pi_worker_transport.pending is None
+        assert pi_worker_transport.active(call["run_id"]) is False
+        assert pi_worker_transport.attach(AsyncMock(), guarded=True)
+        assert pi_route.pi_workflow._dispatch_ready(1, {}) is True
+
+    asyncio.run(scenario())

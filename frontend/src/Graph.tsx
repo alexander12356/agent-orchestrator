@@ -354,7 +354,7 @@ export function piWorkerFailureLabel(reason?: string | null) {
   return label ?? piStopReasonLabels.unknown;
 }
 
-function PiReconcileWorker({ task, pi, reload, notify, workerOnline }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void; workerOnline?: boolean | null }) {
+function PiReconcileWorker({ task, pi, reload, notify, workerOnline }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string, kind?: 'success' | 'error') => void; workerOnline?: boolean | null }) {
   const [sha, setSha] = useState('');
   const [busy, setBusy] = useState(false);
   async function retryWorker() {
@@ -364,22 +364,27 @@ function PiReconcileWorker({ task, pi, reload, notify, workerOnline }: { task: T
       await piResume(task.id, { run_id: pi.run_id, retry_worker: true });
       notify('Воркер поставлен в очередь на повторный прогон' + (workerOnline === false ? '; запустится автоматически при подключении Pi Worker' : ''));
       reload();
-    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) {
+      notify(`Повторить воркера: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      reload();
+    }
     finally { setBusy(false); }
   }
   async function confirmSha() {
-    if (!isValidSha(sha)) { notify('Введите полный 40-символьный SHA'); return; }
+    if (!isValidSha(sha)) { notify('Введите полный 40-символьный SHA', 'error'); return; }
     setBusy(true);
     try {
       await piResume(task.id, { run_id: pi.run_id, confirmed_sha: normalizeSha(sha) });
       notify('SHA подтверждён — открывается черновик PR');
       reload();
-    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { notify(`Подтвердить SHA: ${error instanceof Error ? error.message : String(error)}`, 'error'); reload(); }
     finally { setBusy(false); }
   }
   return <section aria-label="Сверка результата Unity Worker" className="border-b border-amber-700/60 bg-amber-950/30 px-4 py-3">
     <div className="flex items-center gap-2 text-xs font-semibold text-amber-200"><CircleAlert size={15} className="shrink-0" aria-hidden="true"/><span>Сверка результата Unity Worker</span></div>
     <p className="mt-1 text-xs text-amber-100">Причина: {piWorkerFailureLabel(pi.worker_failure_reason)}</p>
+    {pi.worker_error && <p className="mt-1 break-words text-xs text-amber-50">Ошибка воркера: {pi.worker_error}</p>}
+    {pi.dispatch_error && <p className="mt-1 break-words text-xs text-amber-50">Ошибка отправки: {pi.dispatch_error}</p>}
     <p className="mt-1 text-[11px] text-amber-200/70">Воркер не вернул подтверждённый коммит. Проверьте журнал воркера и ветку задачи на remote, затем выберите одно действие.</p>
     <div className="mt-3 flex flex-wrap items-end gap-2">
       <button className="btn !px-2 !py-1 text-[11px]" disabled={busy} title="Новый полный прогон воркера с тем же утверждённым планом (новый run_id)" onClick={retryWorker}>Повторить воркера</button>
@@ -396,7 +401,7 @@ function PiRoster({ title, agents }: { title: string; agents: PiAgent[] }) {
   </section>;
 }
 
-function PiGraph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void }) {
+function PiGraph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string, kind?: 'success' | 'error') => void }) {
   const [continuing, setContinuing] = useState(false);
   const status = task.merged_to_main ? 'Влито в main' : task.status === 'pi_queued' && task.dependencies.some(d => !d.merged_to_main)
     ? 'Ожидание зависимостей' : task.status === 'pi_queued' ? 'В очереди' : piPhases[pi.phase] ?? pi.phase;
@@ -406,7 +411,7 @@ function PiGraph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reload:
       await api(`/tasks/${task.id}/pi/resume`, { method: 'POST', body: '{}' });
       notify('Сессия Pi продолжена');
       reload();
-    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { notify(error instanceof Error ? error.message : String(error), 'error'); }
     finally { setContinuing(false); }
   }
   return <div className="grid gap-4 p-5">
@@ -435,7 +440,7 @@ function PiQuestions({ pi }: { pi: PiTask }) {
   </section>;
 }
 
-function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void; workerHealth?: { pi_worker_online?: boolean } | null }) {
+function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string, kind?: 'success' | 'error') => void; workerHealth?: { pi_worker_online?: boolean } | null }) {
   const [tab, setTab] = useState<'documentation' | 'implementation'>('documentation');
   const [continuing, setContinuing] = useState(false);
   useEffect(() => setTab('documentation'), [task.id]);
@@ -488,7 +493,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
           ? 'Очистка worktree запрошена; будет выполнена при подключении Pi Worker'
           : 'Очистка worktree запрошена');
       reload();
-    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { notify(error instanceof Error ? error.message : String(error), 'error'); }
     finally { setContinuing(false); }
   }
   return <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,7fr)_minmax(330px,3fr)]">
@@ -514,6 +519,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
       {pi.phase === 'dispatch' && workerHealth?.pi_worker_online === false && <section aria-label="Pi Worker отключён" className="border-b border-amber-700/60 bg-amber-950/30 px-4 py-3">
         <div className="flex items-center gap-2 text-xs font-semibold text-amber-200"><CircleAlert size={15} className="shrink-0" aria-hidden="true"/><span>Pi Worker отключён: назначение будет отправлено автоматически при его подключении.</span></div>
       </section>}
+      {pi.phase === 'dispatch' && pi.dispatch_error && <p className="border-b border-rose-900/60 bg-rose-950/30 px-4 py-2 text-xs text-rose-200" role="status">{pi.dispatch_error}</p>}
       {held && <PiStopReason reason={task.hold_reason}/>}
       {piReconcileVisible(pi) && <PiReconcileWorker task={task} pi={pi} reload={reload} notify={notify} workerOnline={workerHealth?.pi_worker_online}/>}
       <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
@@ -534,7 +540,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
   </div>;
 }
 
-export default function Graph({ task, tasks, agents, reload, selectTask, notify, workerHealth }: { workerHealth?: WorkerHealth | null; task: Task; tasks: Task[]; agents: Agent[]; reload: () => void; selectTask: (id: number) => void; notify: (message: string) => void }) {
+export default function Graph({ task, tasks, agents, reload, selectTask, notify, workerHealth }: { workerHealth?: WorkerHealth | null; task: Task; tasks: Task[]; agents: Agent[]; reload: () => void; selectTask: (id: number) => void; notify: (message: string, kind?: 'success' | 'error') => void }) {
   const [selectedStage, setSelectedStage] = useState(Math.min(Math.max(task.current_stage, 1), 5));
   const [selectedEdge, setSelectedEdge] = useState('');
   const [revisionEdge, setRevisionEdge] = useState<{ source: number; target: number } | null>(null);
@@ -549,7 +555,7 @@ export default function Graph({ task, tasks, agents, reload, selectTask, notify,
   async function startPi() {
     setStartingPi(true);
     try { await api(`/tasks/${task.id}/pi/start`, { method: 'POST' }); reload(); }
-    catch (error) { notify(String(error)); }
+    catch (error) { notify(String(error), 'error'); }
     finally { setStartingPi(false); }
   }
   const runs = task.runs || [];

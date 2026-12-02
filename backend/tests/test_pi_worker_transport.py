@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from app import pi_route
 from app.config import settings
 from app.main import dispatcher
 from app.pi_worker_protocol import (
@@ -74,9 +75,11 @@ def test_roster_disconnect_and_no_redispatch():
         with pytest.raises(PiWorkerUncertain):
             await task
         assert not transport.active_agents
-        # A disconnect alone must not release the reserved slot.
-        assert transport.pending is not None
-        assert not transport.attach(AsyncMock())
+        # No terminal arrived, so the slot must not block a later worker.
+        assert transport.pending is None
+        assert transport.active(call["run_id"]) is False
+        assert transport.attach(AsyncMock())
+        # The same run_id was already dispatched and must not be replayed.
         with pytest.raises(PiWorkerUncertain):
             await transport.run(**call)
         socket.send_json.assert_awaited_once()
@@ -96,10 +99,10 @@ def test_disconnect_immediately_fails_run_and_keeps_reserve():
         with pytest.raises(PiWorkerUncertain):
             await asyncio.wait_for(task, 0.1)
         # The disconnect wakes the waiter without proving the Worker stopped,
-        # so the slot stays reserved until the operator reconciles the run.
-        assert transport.pending is not None
-        assert transport.release(call["run_id"]) is True
+        # and clears the slot so a later dispatch is not blocked forever.
         assert transport.pending is None
+        assert transport.active(call["run_id"]) is False
+        assert transport.release(call["run_id"]) is False
 
     asyncio.run(scenario())
 
@@ -214,11 +217,19 @@ def test_result_reason_is_validated_and_old_worker_keeps_working():
         task = asyncio.create_task(transport.run(**call))
         await asyncio.sleep(0)
         ids = correlation(socket.send_json.call_args.args[0])
-        # An invalid reason must not resolve the pending assignment.
+        # An unfamiliar string reason is an ordinary failure, normalized to unknown.
         transport.receive(socket, {**ids, "type": RESULT, "status": "failed",
                                    "error": "Unity failed", "reason": "duration"})
+        result = await task
+        assert result["status"] == "failed" and result["reason"] == "unknown"
+        # A non-string reason is still rejected; an omitted reason is accepted.
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[-1])
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed",
+                                   "error": "Unity failed", "reason": ["duration"]})
         assert not task.done() and transport.pending is not None
-        # An old worker that omits reason is still accepted.
         transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
         result = await task
         assert result == {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"}
@@ -235,21 +246,30 @@ def test_result_reason_is_validated_and_old_worker_keeps_working():
     asyncio.run(scenario())
 
 
-def test_timeout_releases_only_on_terminal_or_disconnect():
+def test_timeout_with_socket_connected_frees_the_slot_for_another_dispatch():
     async def scenario():
-        transport = PiWorkerTransport()
         socket = AsyncMock()
-        assert transport.attach(socket)
+        assert pi_worker_transport.attach(socket, guarded=True)
         with pytest.raises(PiWorkerUncertain):
-            await transport.run(**args(), timeout=0.01)
-        with pytest.raises(PiWorkerUnavailable):
-            await transport.run(**args())
-        ids = correlation(socket.send_json.call_args.args[0])
-        transport.receive(socket, {**ids, "type": ROSTER, "active_agents": []})
-        assert not transport.active_agents
-        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+            await pi_worker_transport.run(**args(), timeout=0.01)
+        assert pi_worker_transport.pending is None
+        assert pi_worker_transport.socket is socket
+        assert pi_route.pi_workflow._dispatch_ready(99, {}) is True
+
+        transport = PiWorkerTransport()
+        held = AsyncMock()
+        assert transport.attach(held)
+
+        async def durable(message, ids):
+            raise ValueError("storage unavailable")
+
+        task = asyncio.create_task(transport.run(**args(), durable=durable))
         await asyncio.sleep(0)
-        assert transport.pending is None
+        ids = correlation(held.send_json.call_args.args[0])
+        transport.receive(held, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        with pytest.raises(ValueError):
+            await task
+        assert transport.pending is not None
 
     asyncio.run(scenario())
 
@@ -756,10 +776,10 @@ def test_stop_is_not_sent_after_terminal_or_when_send_is_unconfirmed():
         with pytest.raises(PiWorkerUncertain):
             await task
         assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
-        assert transport.pending is not None
-        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
-        assert transport.release(call["run_id"]) is True
         assert transport.pending is None
+        assert transport.active(call["run_id"]) is False
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        assert transport.release(call["run_id"]) is False
 
     asyncio.run(disconnect())
 
@@ -791,7 +811,7 @@ def test_stop_is_not_sent_after_terminal_or_when_send_is_unconfirmed():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert transport.pending is not None
+        assert transport.pending is None
 
         transport = PiWorkerTransport()
         socket = AsyncMock()

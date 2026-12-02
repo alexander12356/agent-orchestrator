@@ -1,5 +1,5 @@
-import { CheckCircle2, LayoutList, Settings2, Share2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, LayoutList, Settings2, Share2, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import Graph from './Graph';
 import Settings from './Settings';
@@ -14,8 +14,19 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [selected, setSelected] = useState<Task | null>(null);
   const [health, setHealth] = useState<WorkerHealth | null>(null);
-  const [toast, setToast] = useState('');
-  const notify = useCallback((message: string) => { setToast(message); window.setTimeout(() => setToast(''), 3500); }, []);
+  const [toast, setToast] = useState<{ message: string; kind: 'success' | 'error' } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const toastKind = useRef<'success' | 'error' | null>(null);
+  const notify = useCallback((message: string, kind: 'success' | 'error' = 'success') => {
+    if (toastKind.current === 'error' && kind === 'success') return;
+    toastKind.current = kind;
+    setToast({ message, kind });
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      toastKind.current = null;
+      setToast(null);
+    }, kind === 'error' ? 6000 : 3500);
+  }, []);
   const reload = useCallback(async () => {
     try {
       const [nextTasks, nextAgents, nextHealth] = await Promise.all([api<Task[]>('/tasks'), api<Agent[]>('/agents'), api<WorkerHealth>('/health')]);
@@ -46,6 +57,6 @@ export default function App() {
     <div hidden={tab !== 'tasks'}><Tasks tasks={tasks} agents={agents} reload={reload} openTask={openTask} onDeleted={id => { if (selectedId === id) { setSelectedId(null); setSelected(null); } reload(); }} notify={notify}/></div>
     {tab === 'settings' && <Settings agents={agents} reload={reload} notify={notify}/>} 
     {tab === 'graph' && (selected ? <Graph workerHealth={health} task={selected} tasks={tasks} agents={agents} reload={reload} selectTask={setSelectedId} notify={notify}/> : <div className="p-10 text-center text-sm text-slate-500">Выберите задачу на вкладке «Задачи»</div>)}
-    {toast && <div className="fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg border border-emerald-800 bg-[#12251f] px-4 py-3 text-xs text-emerald-200 shadow-2xl"><CheckCircle2 size={16}/>{toast}</div>}
+    {toast && <div role={toast.kind === 'error' ? 'alert' : 'status'} className={`fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg border px-4 py-3 text-xs shadow-2xl ${toast.kind === 'error' ? 'border-rose-800 bg-[#2a1215] text-rose-200' : 'border-emerald-800 bg-[#12251f] text-emerald-200'}`}>{toast.kind === 'error' ? <XCircle size={16}/> : <CheckCircle2 size={16}/>}{toast.message}</div>}
   </div>;
 }

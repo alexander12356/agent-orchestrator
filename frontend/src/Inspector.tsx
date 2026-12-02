@@ -10,7 +10,7 @@ import { Artifact, Task } from './types';
 
 export type InspectorTab = 'description' | 'stage';
 
-export default function Inspector({ task, stage, tab, onTabChange, reload, notify }: { task: Task; stage: number; tab: InspectorTab; onTabChange: (tab: InspectorTab) => void; reload: () => void; notify: (message: string) => void }) {
+export default function Inspector({ task, stage, tab, onTabChange, reload, notify }: { task: Task; stage: number; tab: InspectorTab; onTabChange: (tab: InspectorTab) => void; reload: () => void; notify: (message: string, kind?: 'success' | 'error') => void }) {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [chatContent, setChatContent] = useState('');
   const [answer, setAnswer] = useState('');
@@ -68,11 +68,11 @@ export default function Inspector({ task, stage, tab, onTabChange, reload, notif
     const [path, message] = actions[kind];
     setBusy(true);
     try { await api(`/tasks/${task.id}/${path}`, { method: 'POST', body: kind === 'merge' ? '{}' : undefined }); notify(message); await reload(); }
-    catch (e) { notify((e as Error).message); } finally { setBusy(false); }
+    catch (e) { notify((e as Error).message, 'error'); } finally { setBusy(false); }
   };
   const submitAnswer = async () => {
     if (!answer.trim()) return;
-    try { await api(`/tasks/${task.id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }); setAnswer(''); notify('Ответ сохранен, документация перезапущена'); reload(); } catch (e) { notify((e as Error).message); }
+    try { await api(`/tasks/${task.id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }); setAnswer(''); notify('Ответ сохранен, документация перезапущена'); reload(); } catch (e) { notify((e as Error).message, 'error'); }
   };
   const runs = (task.runs || []).filter(r => r.stage === stage);
   const usage = sumUsage(runs);

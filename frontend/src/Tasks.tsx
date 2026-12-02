@@ -8,7 +8,7 @@ import { Agent, Task } from './types';
 
 const filters = [['all', 'Все'], ['open', 'Open'], ['active', 'В работе'], ['waiting', 'Ожидают'], ['pr', 'Готово к PR'], ['done', 'Завершены']];
 
-export default function Tasks({ tasks, agents, reload, openTask, onDeleted, notify }: { tasks: Task[]; agents: Agent[]; reload: () => void; openTask: (id: number) => void; onDeleted: (id: number) => void; notify: (message: string) => void }) {
+export default function Tasks({ tasks, agents, reload, openTask, onDeleted, notify }: { tasks: Task[]; agents: Agent[]; reload: () => void; openTask: (id: number) => void; onDeleted: (id: number) => void; notify: (message: string, kind?: 'success' | 'error') => void }) {
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [selectedPath, setSelectedPath] = useState<string[]>([]);
@@ -29,7 +29,7 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
       await api(`/tasks/${task.id}`, { method: 'DELETE' });
       onDeleted(task.id);
       notify(`Задача #${task.id} удалена`);
-    } catch (error) { notify((error as Error).message); }
+    } catch (error) { notify((error as Error).message, 'error'); }
   };
   const changeExecution = async (task: Task, action: 'start' | 'pause') => {
     setPending(task.id);
@@ -38,7 +38,7 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
       await reload();
       if (action === 'pause') notify(`Пайплайн задачи #${task.id} приостановлен`);
       else notify(['needs_human', 'paused'].includes(task.status) ? `Задача #${task.id} продолжена` : `Пайплайн задачи #${task.id} запущен`);
-    } catch (error) { notify((error as Error).message); }
+    } catch (error) { notify((error as Error).message, 'error'); }
     finally { setPending(null); }
   };
   const canStartPiV2 = (task: Task) => !!task.pi_available && !task.merged_to_main && task.status === 'open' && !task.pi && !(task.runs?.length);
@@ -49,7 +49,7 @@ export default function Tasks({ tasks, agents, reload, openTask, onDeleted, noti
       notify(`Задача #${task.id} переведена в Pi v2`);
       await reload();
     } catch (error) {
-      notify((error as Error).message);
+      notify((error as Error).message, 'error');
       await reload();
     } finally { setPiPending(null); }
   };
