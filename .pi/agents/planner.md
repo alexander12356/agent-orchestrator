@@ -2,7 +2,7 @@
 name: planner
 description: Пишет SDD-спецификации и планы реализации по переданному контексту
 model: zai/glm-5.4
-thinking: medium
+thinking: high
 tools: read
 skills: false
 extensions: false

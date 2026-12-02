@@ -2,7 +2,7 @@
 name: architect
 description: Разбирает сложные архитектурные решения и риски совместимости
 model: zai/glm-5.4
-thinking: medium
+thinking: max
 tools: none
 skills: false
 extensions: false

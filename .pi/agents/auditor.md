@@ -2,7 +2,7 @@
 name: auditor
 description: Проверяет спеки, код, архитектуру и планы на противоречия, риски и регрессии
 model: zai/glm-5.4
-thinking: medium
+thinking: high
 tools: read, grep, find
 skills: false
 extensions: false
