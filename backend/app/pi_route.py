@@ -16,7 +16,7 @@ from uuid import uuid4
 from .config import settings
 from .database import connect, dumps, now, transaction
 from .dispatcher import dispatcher
-from .pi_worker_protocol import QUESTION, SHA, TIMEOUT_CHECKPOINTED, github_repository, valid_id
+from .pi_worker_protocol import CLEANED, CLEANUP_FAILED, MAX_CLEANUP_ERROR_LEN, QUESTION, SHA, TIMEOUT_CHECKPOINTED, github_repository, valid_id
 from .pi_worker_transport import WORKER_FAILURE_REASONS, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 from .repo import _git
 from .tracker import BOT_PREFIXES, fetch_chat_message, find_reply, publish_questions
@@ -281,6 +281,11 @@ class PiWorkflow:
         if row is None:
             return None
         state = json.loads(row["state"])
+        task = conn.execute(
+            "SELECT cleanup_pending, merged_to_main FROM tasks WHERE id=?", (task_id,),
+        ).fetchone()
+        cleanup_pending = bool(task["cleanup_pending"]) if task is not None else False
+        merged_to_main = bool(task["merged_to_main"]) if task is not None else False
         run_id = state.get("run_id")
         saved = state.get("pi_session")
         version = route_version(state)
@@ -303,8 +308,12 @@ class PiWorkflow:
                                          server_active=row["phase"] in SESSION_PHASES,
                                          worker_active=row["phase"] == "submitted"),
                     checkpoint=self.checkpoint(row["phase"], state) if version >= 2 else None,
-                    controls=self.controls(task_id, row["phase"], state) if version >= 2 else None,
-                    stopping=bool(state.get("stop_requested")) if version >= 2 else None)
+                    controls=self.controls(task_id, row["phase"], state, cleanup_pending=cleanup_pending,
+                                           merged_to_main=merged_to_main) if version >= 2 else None,
+                    stopping=bool(state.get("stop_requested")) if version >= 2 else None,
+                    worktree_cleaned=bool(state.get("worktree_cleaned")),
+                    cleanup_pending=cleanup_pending,
+                    cleanup_error=state.get("cleanup_error"))
 
     @staticmethod
     def checkpoint(phase, state):
@@ -315,10 +324,13 @@ class PiWorkflow:
                        control_version=state.get("control_version", 0))
         return hashlib.sha256(dumps(payload).encode()).hexdigest()
 
-    def controls(self, task_id, phase, state):
+    def controls(self, task_id, phase, state, *, cleanup_pending=False, merged_to_main=False):
         return {"stop": self._stop_capability(phase, state),
-                "continue": self._continue_capability(phase, state),
-                "restart": self._restart_capability(task_id, phase, state)}
+                "continue": self._continue_capability(phase, state, cleanup_pending=cleanup_pending),
+                "restart": self._restart_capability(task_id, phase, state, cleanup_pending=cleanup_pending),
+                "cleanup": self._cleanup_capability(task_id, phase, state,
+                                                    cleanup_pending=cleanup_pending,
+                                                    merged_to_main=merged_to_main)}
 
     @staticmethod
     def _stop_capability(phase, state):
@@ -335,8 +347,12 @@ class PiWorkflow:
         return dict(enabled=False, kind=None, reason="Stop is not available for this phase")
 
     @staticmethod
-    def _continue_capability(phase, state):
+    def _continue_capability(phase, state, *, cleanup_pending=False):
         prior = state.get("held_from")
+        if cleanup_pending:
+            return dict(enabled=False, kind=None, reason="Очистка worktree в очереди")
+        if state.get("worktree_cleaned"):
+            return dict(enabled=False, kind=None, reason="Worktree удалён")
         if phase == "operator" and prior in SESSION_PHASES and isinstance(state.get("pi_session"), dict):
             return dict(enabled=True, kind="resume", reason=None)
         if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
@@ -356,8 +372,10 @@ class PiWorkflow:
         return dict(enabled=False, kind=None, reason="Continue is not available for this phase")
 
     @staticmethod
-    def _restart_capability(task_id, phase, state):
+    def _restart_capability(task_id, phase, state, *, cleanup_pending=False):
         prior = state.get("held_from")
+        if cleanup_pending:
+            return dict(enabled=False, kind=None, reason="Очистка worktree в очереди")
         if phase in ("operator", "stopped") and prior in {"plan", "plan_review", "dispatch"} and not state.get("sha"):
             return dict(enabled=True, kind="replan", reason=None)
         if phase == "operator" and prior == "submitted":
@@ -371,6 +389,69 @@ class PiWorkflow:
                         reason="Answer the question first; restart from scratch is unavailable for a Unity question")
         return dict(enabled=False, kind=None, reason="Restart is not available for this phase")
 
+    def _cleanup_capability(self, task_id, phase, state, *, cleanup_pending=False, merged_to_main=False):
+        run_id = state.get("run_id")
+        if cleanup_pending:
+            online = (pi_worker_transport.socket is not None
+                      and "cleanup" in pi_worker_transport.capabilities)
+            if online:
+                return dict(enabled=True, kind="retry", reason=None)
+            return dict(enabled=False, kind="retry",
+                        reason="Pi Worker офлайн или не поддерживает cleanup")
+        if phase not in ("stopped", "done", "operator"):
+            return dict(enabled=False, kind=None, reason="Очистка недоступна для этой фазы")
+        if task_id in self.jobs:
+            return dict(enabled=False, kind=None, reason="Pi task is still active")
+        if pi_worker_transport.active(run_id):
+            return dict(enabled=False, kind=None, reason="Worker operation has not settled")
+        if phase == "done" and not merged_to_main:
+            return dict(enabled=False, kind=None, reason="PR не влит")
+        if phase == "operator" and state.get("held_from") not in {"plan", "plan_review", "dispatch", "submitted_timeout"}:
+            return dict(enabled=False, kind=None, reason="Очистка недоступна для этого операторского чекпоинта")
+        if state.get("worktree_cleaned"):
+            return dict(enabled=False, kind=None, reason="Worktree уже очищен")
+        return dict(enabled=True, kind="immediate", reason=None)
+
+    def worktree_cleaned(self, message):
+        task_id = message.get("task_id")
+        branch = message.get("branch_name")
+        kind = message.get("type")
+        if type(task_id) is not int or task_id <= 0 or not isinstance(branch, str) or not branch.strip():
+            return
+        if kind not in (CLEANED, CLEANUP_FAILED):
+            return
+        with transaction() as conn:
+            pending = conn.execute(
+                "SELECT id FROM tasks WHERE id=? AND cleanup_pending=1 AND branch_name=?",
+                (task_id, branch),
+            ).fetchone()
+            if pending is None:
+                return
+            if kind == CLEANED:
+                conn.execute(
+                    "UPDATE tasks SET cleanup_pending=0, cleanup_head=NULL, worktree_path=NULL WHERE id=?",
+                    (task_id,),
+                )
+                row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                if row is not None:
+                    state = json.loads(row["state"])
+                    state["worktree_cleaned"] = True
+                    state["cleanup_error"] = None
+                    state["control_version"] = state.get("control_version", 0) + 1
+                    conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(state), task_id))
+            else:
+                error = message.get("error")
+                if not isinstance(error, str):
+                    error = ""
+                error = error[:MAX_CLEANUP_ERROR_LEN]
+                row = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                if row is not None:
+                    state = json.loads(row["state"])
+                    state["worktree_cleaned"] = False
+                    state["cleanup_error"] = error
+                    state["control_version"] = state.get("control_version", 0) + 1
+                    conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(state), task_id))
+
     def _save(self, conn, task_id, phase, state, reason=None, pr_url=None):
         stage, status = PI_PHASES[phase]
         if route_version(state) >= 2:
@@ -379,6 +460,13 @@ class PiWorkflow:
         conn.execute("UPDATE tasks SET status=?, current_stage=COALESCE(NULLIF(?,0), current_stage), hold_reason=?, "
                      "pr_url=COALESCE(?,pr_url), updated_at=? WHERE id=?",
                      (status, stage, reason, pr_url, now(), task_id))
+
+    def _save_new_run(self, conn, task_id, phase, state, **kwargs):
+        """Persist a fresh run and clear any stale cleanup state."""
+        state.pop("worktree_cleaned", None)
+        state.pop("cleanup_error", None)
+        conn.execute("UPDATE tasks SET cleanup_pending=0, cleanup_head=NULL WHERE id=?", (task_id,))
+        self._save(conn, task_id, phase, state, **kwargs)
 
     def queue_notification(self, task_id, event, *, reason=None, link=None):
         dispatcher.queue_pi_notification(task_id, event, reason=reason, link=link)
@@ -525,7 +613,7 @@ class PiWorkflow:
     async def control(self, task_id, action, checkpoint):
         if not settings.pi_enabled:
             raise ValueError("Pi mode disabled")
-        if action not in ("continue", "restart", "stop"):
+        if action not in ("continue", "restart", "stop", "cleanup"):
             raise ValueError("Unsupported Pi control action")
         with connect() as conn:
             row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -539,8 +627,17 @@ class PiWorkflow:
             raise ValueError("Checkpoint changed; refresh the stage and try again")
 
         prior = state.get("held_from")
+        if action in ("continue", "restart"):
+            with connect() as conn:
+                task_row = conn.execute("SELECT cleanup_pending FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if task_row and task_row["cleanup_pending"]:
+                raise ValueError("Очистка worktree в очереди")
+
         if action == "stop":
             return await self._control_stop(task_id, phase, state, original)
+
+        if action == "cleanup":
+            return await self._control_cleanup(task_id, phase, state, original)
 
         if action == "continue":
             if (phase == "operator" and prior in SESSION_PHASES
@@ -577,7 +674,7 @@ class PiWorkflow:
                     restarted.pop("held_from", None)
                     restarted.pop("stop_requested", None)
                     restarted.pop("stop_reason", None)
-                    self._save(conn, task_id, "plan", restarted)
+                    self._save_new_run(conn, task_id, "plan", restarted)
                 self.schedule()
             return dict(action=action, status="restarted")
         raise ValueError("Restart is not available for this checkpoint")
@@ -614,6 +711,45 @@ class PiWorkflow:
             self._save(conn, task_id, "plan", plan_state, reason="Stop requested; waiting for a safe boundary")
         self.stops[task_id] = reason
         return dict(action="stop", status="deferred")
+
+    async def _control_cleanup(self, task_id, phase, state, original):
+        with transaction() as conn:
+            current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not current or current["phase"] != phase or current["state"] != original:
+                raise ValueError("Checkpoint changed; refresh and try again")
+            task = conn.execute("SELECT merged_to_main, cleanup_pending FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if task is None:
+                raise ValueError("Pi task not found")
+            fresh = json.loads(current["state"])
+            if phase not in ("stopped", "done", "operator"):
+                raise ValueError("Cleanup is not available for this phase")
+            if task_id in self.jobs:
+                raise ValueError("Pi task is still active")
+            if pi_worker_transport.active(fresh.get("run_id")):
+                raise ValueError("Worker operation has not settled")
+            if phase == "done" and not task["merged_to_main"]:
+                raise ValueError("PR не влит")
+            if phase == "operator" and fresh.get("held_from") not in {"plan", "plan_review", "dispatch", "submitted_timeout"}:
+                raise ValueError("Очистка недоступна для этого операторского чекпоинта")
+            if fresh.get("worktree_cleaned"):
+                raise ValueError("Worktree уже очищен")
+            online = (pi_worker_transport.socket is not None
+                      and "cleanup" in pi_worker_transport.capabilities)
+            fresh["cleanup_error"] = None
+            fresh["control_version"] = fresh.get("control_version", 0) + 1
+            if task["cleanup_pending"]:
+                if not online:
+                    raise ValueError("Pi Worker офлайн или не поддерживает cleanup")
+                conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(fresh), task_id))
+            else:
+                cleanup_head = fresh.get("approved_sha") if phase == "done" else None
+                conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(fresh), task_id))
+                conn.execute(
+                    "UPDATE tasks SET cleanup_pending=1, cleanup_head=?, updated_at=? WHERE id=?",
+                    (cleanup_head, now(), task_id),
+                )
+        await dispatcher.send_pending_cleanup(task_id)
+        return dict(action="cleanup", status="requested")
 
     def recover(self):
         with transaction() as conn:
@@ -1231,8 +1367,11 @@ class PiWorkflow:
             run_id = uuid4().hex
             state["run_id"] = run_id
         transport_timeout = pi_worker_transport_timeout()
-        self.save(task_id, "submitted", state)  # commit before the socket can send anything
-
+        if timeout_resume:
+            self.save(task_id, "submitted", state)  # commit before the socket can send anything
+        else:
+            with transaction() as conn:
+                self._save_new_run(conn, task_id, "submitted", state)
         async def durable(message, ids):
             state["request_id"] = ids["request_id"]
             if message.get("status") == "question":
@@ -1255,6 +1394,13 @@ class PiWorkflow:
             if message.get("status") == "completed":
                 state.pop("durable_reserve", None)
                 state.pop("worker_timeout_checkpointed", None)
+                checkpoint = message.get("checkpoint")
+                if isinstance(checkpoint, dict) and isinstance(checkpoint.get("worktree"), str) and checkpoint["worktree"].strip():
+                    with connect() as conn:
+                        conn.execute(
+                            "UPDATE tasks SET worktree_path=? WHERE id=? AND worktree_path IS NULL",
+                            (checkpoint["worktree"], task_id),
+                        )
                 state.update(sha=message["sha"], worker_result=message, approved_sha=message["sha"])
                 self.record_worker_subagents(state, ids["run_id"])
                 self.record_worker_root(state, ids["run_id"])
@@ -1468,6 +1614,13 @@ class PiWorkflow:
             self.record_worker_subagents(state, state["run_id"])
             self.record_worker_root(state, state["run_id"])
             state.update(sha=outcome["sha"], worker_result=outcome, approved_sha=None)
+            checkpoint = outcome.get("checkpoint")
+            if isinstance(checkpoint, dict) and isinstance(checkpoint.get("worktree"), str) and checkpoint["worktree"].strip():
+                with connect() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET worktree_path=? WHERE id=? AND worktree_path IS NULL",
+                        (checkpoint["worktree"], task_id),
+                    )
             self.save(task_id, "review", state)
             return f"Worker successfully pushed {outcome['sha']}. Stop; the host will start independent SHA review."
 
@@ -1601,9 +1754,14 @@ class PiWorkflow:
         if not settings.pi_enabled or task_id in self.jobs:
             raise ValueError("Pi mode disabled or task still active")
         with connect() as conn:
-            row = conn.execute("SELECT phase, state, branch_name FROM pi_tasks JOIN tasks ON task_id=id WHERE id=?", (task_id,)).fetchone()
+            row = conn.execute(
+                "SELECT phase, state, branch_name, cleanup_pending FROM pi_tasks JOIN tasks ON task_id=id WHERE id=?",
+                (task_id,),
+            ).fetchone()
         if not row or row["phase"] != "operator":
             raise ValueError("Task is not waiting for an operator")
+        if row["cleanup_pending"]:
+            raise ValueError("Очистка worktree в очереди")
         original = row["state"]
         state = json.loads(original)
         version = route_version(state)
@@ -1696,7 +1854,10 @@ class PiWorkflow:
             current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
             if not current or current["phase"] != "operator" or current["state"] != original:
                 raise ValueError("Checkpoint changed")
-            self._save(conn, task_id, phase, state)
+            if phase in ("plan", "dispatch"):
+                self._save_new_run(conn, task_id, phase, state)
+            else:
+                self._save(conn, task_id, phase, state)
         self.schedule()
 
 

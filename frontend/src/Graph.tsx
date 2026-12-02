@@ -472,13 +472,18 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
     return map;
   }, [roster]);
   const otherRoster = useMemo(() => roster.filter(agent => !piRoleOf(agent.type)), [roster]);
-  async function runControl(action: 'continue' | 'stop' | 'restart') {
+  async function runControl(action: 'continue' | 'stop' | 'restart' | 'cleanup') {
+    if (action === 'cleanup' && !window.confirm('Удаляются worktree, локальная и удалённая ветка и журналы; необъединённые коммиты будут потеряны.')) return;
     setContinuing(true);
     try {
       const result = await piControl(task.id, action, pi.checkpoint);
       notify(action === 'stop'
         ? result.status === 'deferred' ? 'Остановка будет выполнена на безопасной границе' : 'Этап остановлен'
-        : action === 'continue' ? 'Этап продолжен' : 'Этап перезапущен');
+        : action === 'continue' ? 'Этап продолжен'
+        : action === 'restart' ? 'Этап перезапущен'
+        : workerHealth?.pi_worker_online === false
+          ? 'Очистка worktree запрошена; будет выполнена при подключении Pi Worker'
+          : 'Очистка worktree запрошена');
       reload();
     } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
     finally { setContinuing(false); }
@@ -493,7 +498,11 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
         </div>
         <span className="text-xs text-slate-400">PR: {prStatus}</span>
         {task.pr_url && <a className="text-xs text-indigo-400" href={task.pr_url} target="_blank" rel="noreferrer">Открыть PR</a>}
+        {pi.cleanup_pending && <span className="text-xs text-amber-400" role="status">Очистка worktree ожидается</span>}
+        {pi.cleanup_error && <span className="max-w-72 text-xs text-rose-400" title={pi.cleanup_error}>{pi.cleanup_error}</span>}
+        {pi.worktree_cleaned && <span className="text-xs text-emerald-400">Worktree очищен</span>}
         {pi.controls && <div className="flex items-center gap-1" role="group" aria-label="Управление этапом">
+          <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.cleanup?.enabled || continuing} title={pi.controls.cleanup?.reason ?? undefined} onClick={() => runControl('cleanup')}>Очистить worktree</button>
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.continue.enabled || continuing} title={pi.controls.continue.reason ?? undefined} onClick={() => runControl('continue')}>{piContinueLabel(pi.controls.continue)}</button>
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.restart.enabled || continuing} title={pi.controls.restart.reason ?? undefined} onClick={() => runControl('restart')}>Перезапустить</button>
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.stop.enabled || continuing} title={pi.controls.stop.reason ?? undefined} onClick={() => runControl('stop')}>Остановить</button>

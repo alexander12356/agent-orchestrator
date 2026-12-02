@@ -11,9 +11,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+import app.dispatcher as dispatcher_module
 from app import pi_route
 from app.config import settings
-from app.database import connect
+from app.database import connect, now
 from app.main import dispatcher
 from app.pi_worker_protocol import QUESTION, RESULT, ROSTER, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation
 from app.pi_worker_transport import PiWorkerUncertain, pi_worker_transport
@@ -92,9 +93,22 @@ def socket(client):
     })
 
 
+def cleanup_socket(client):
+    return client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers={
+        "Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+        "X-Pi-Worker-Capabilities": "cleanup",
+    })
+
+
 def report(worker, assignment, sha):
     worker.send_json({**correlation(assignment), "type": RESULT, "status": "completed", "sha": sha,
                       "summary": "implemented", "unity": "compiled"})
+
+
+def report_with_checkpoint(worker, assignment, sha, worktree):
+    worker.send_json({**correlation(assignment), "type": RESULT, "status": "completed", "sha": sha,
+                      "summary": "implemented", "unity": "compiled",
+                      "checkpoint": {"worktree": worktree}})
 
 
 def next_assignment(worker):
@@ -1714,3 +1728,450 @@ def test_legacy_retry_does_not_resign_a_tampered_checkpoint(client, harness):
         saved = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
     assert "approved_bundle" not in saved
     assert "bundle_revision" not in saved
+
+
+def test_v2_completed_worker_checkpoint_persists_worktree_path(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    worktree = f"/srv/worktrees/pi-task-{task['id']}"
+    with cleanup_socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report_with_checkpoint(worker, assignment, FIRST, worktree)
+        done = phase(client, task, "done")
+    assert done["pi"]["sha"] == FIRST
+    with connect() as conn:
+        row = conn.execute("SELECT worktree_path FROM tasks WHERE id=?", (task["id"],)).fetchone()
+    assert row["worktree_path"] == worktree
+
+
+def test_v2_merged_webhook_queues_cleanup_and_pi_worker_receives_it(client, harness, monkeypatch):
+    monkeypatch.setattr(settings, "git_webhook_secret", "")
+    task = create(client)
+    phase(client, task, "dispatch")
+    worktree = f"/srv/worktrees/pi-task-{task['id']}"
+    with cleanup_socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report_with_checkpoint(worker, assignment, FIRST, worktree)
+        assert worker.receive_json()["type"] == "PI_UNITY_ACK"
+        done = phase(client, task, "done")
+        response = client.post("/api/webhooks/git", json={
+            "action": "closed",
+            "pull_request": {
+                "merged": True,
+                "base": {"ref": "main"},
+                "head": {"ref": task["branch_name"], "sha": FIRST},
+                "html_url": done["pr_url"],
+            },
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["accepted"] is True
+        message = worker.receive_json()
+    assert message["type"] == "CLEANUP_WORKTREE"
+    assert message["pi"] is True
+    assert message["task_id"] == task["id"]
+    assert message["branch_name"] == task["branch_name"]
+    assert message["worktree_path"] == worktree
+    assert message["head_sha"] == FIRST
+
+
+def test_v2_pending_cleanup_is_sent_when_pi_worker_attaches_later(client, harness, monkeypatch):
+    monkeypatch.setattr(settings, "git_webhook_secret", "")
+    task = create(client)
+    phase(client, task, "dispatch")
+    worktree = f"/srv/worktrees/pi-task-{task['id']}"
+    with socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report_with_checkpoint(worker, assignment, FIRST, worktree)
+        done = phase(client, task, "done")
+    assert done["pr_url"]
+    response = client.post("/api/webhooks/git", json={
+        "action": "closed",
+        "pull_request": {
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": task["branch_name"], "sha": FIRST},
+            "html_url": done["pr_url"],
+        },
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["accepted"] is True
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT cleanup_pending, worktree_path FROM tasks WHERE id=?", (task["id"],),
+        ).fetchone()
+    assert row["cleanup_pending"] == 1
+    assert row["worktree_path"] == worktree
+    with cleanup_socket(client) as worker:
+        message = worker.receive_json()
+    assert message["type"] == "CLEANUP_WORKTREE"
+    assert message["pi"] is True
+    assert message["task_id"] == task["id"]
+    assert message["worktree_path"] == worktree
+
+
+def test_v2_cleanup_is_not_sent_to_a_worker_without_the_capability(client, harness, monkeypatch):
+    task = create(client)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET cleanup_pending=1, worktree_path=NULL, cleanup_head=NULL WHERE id=?",
+            (task["id"],),
+        )
+    socket = AsyncMock()
+    monkeypatch.setattr(dispatcher_module, "pi_worker_transport",
+                        SimpleNamespace(socket=socket, capabilities=frozenset()))
+    asyncio.run(dispatcher.send_pending_cleanup(task["id"]))
+    socket.send_json.assert_not_awaited()
+
+
+def test_v2_cleanup_capability_requires_idle_stopped_or_merged_task(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    assert queued["pi"]["controls"]["cleanup"] == {
+        "enabled": False, "kind": None, "reason": "Очистка недоступна для этой фазы",
+    }
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    assert detail["pi"]["phase"] == "stopped"
+    assert detail["pi"]["controls"]["cleanup"]["enabled"] is True
+    assert detail["pi"]["controls"]["cleanup"]["kind"] == "immediate"
+
+
+def test_v2_control_cleanup_marks_pending_and_blocks_continue(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "cleanup", "status": "requested"}
+    pending = client.get(f"/api/tasks/{task['id']}").json()
+    assert pending["pi"]["cleanup_pending"] is True
+    assert pending["pi"]["checkpoint"] != detail["pi"]["checkpoint"]
+    assert pending["pi"]["controls"]["cleanup"] == {
+        "enabled": False, "kind": "retry", "reason": "Pi Worker офлайн или не поддерживает cleanup",
+    }
+    assert pending["pi"]["controls"]["continue"] == {
+        "enabled": False, "kind": None, "reason": "Очистка worktree в очереди",
+    }
+    assert pending["pi"]["controls"]["restart"]["enabled"] is False
+    with cleanup_socket(client) as worker:
+        message = worker.receive_json()
+        assert message["type"] == "CLEANUP_WORKTREE"
+        assert message["task_id"] == task["id"]
+        assert message["branch_name"] == task["branch_name"]
+        worker.send_json({**message, "type": "WORKTREE_CLEANED"})
+    cleaned = client.get(f"/api/tasks/{task['id']}").json()
+    assert cleaned["pi"]["cleanup_pending"] is False
+    assert cleaned["pi"]["worktree_cleaned"] is True
+    assert cleaned["pi"]["controls"]["cleanup"] == {
+        "enabled": False, "kind": None, "reason": "Worktree уже очищен",
+    }
+    assert cleaned["pi"]["controls"]["continue"] == {
+        "enabled": False, "kind": None, "reason": "Worktree удалён",
+    }
+    assert cleaned["pi"]["controls"]["restart"]["enabled"] is True
+
+
+def test_v2_cleanup_failure_keeps_pending_and_reports_reason(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    requested = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert requested.status_code == 202, requested.text
+    with cleanup_socket(client) as worker:
+        message = worker.receive_json()
+        assert message["type"] == "CLEANUP_WORKTREE"
+        assert message["task_id"] == task["id"]
+        assert message["branch_name"] == task["branch_name"]
+        worker.send_json({**message, "type": "WORKTREE_CLEANUP_FAILED", "error": "dirty worktree"})
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["cleanup_pending"] is True
+    assert view["pi"]["worktree_cleaned"] is False
+    assert view["pi"]["cleanup_error"] == "dirty worktree"
+    with connect() as conn:
+        row = conn.execute("SELECT cleanup_pending FROM tasks WHERE id=?", (task["id"],)).fetchone()
+    assert row["cleanup_pending"] == 1
+
+
+def test_v2_pending_cleanup_blocks_restart_and_resume(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    requested = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert requested.status_code == 202, requested.text
+    pending = client.get(f"/api/tasks/{task['id']}").json()
+
+    restart = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "restart", "checkpoint": pending["pi"]["checkpoint"]})
+    assert restart.status_code == 409, restart.text
+    assert "Очистка worktree в очереди" in restart.json()["detail"]
+
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET phase='operator' WHERE task_id=?", (task["id"],))
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["held_from"] = "submitted"
+        state["run_id"] = "1" * 32
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    resume = client.post(f"/api/tasks/{task['id']}/pi/resume",
+                         json={"run_id": "1" * 32, "retry_worker": True})
+    assert resume.status_code == 409, resume.text
+    assert "Очистка worktree в очереди" in resume.json()["detail"]
+
+
+def test_v2_pending_cleanup_guard_rechecks_phase_before_sending(client, harness, monkeypatch):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    requested = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert requested.status_code == 202, requested.text
+    # A new run starts while the cleanup request is still queued.
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state.pop("held_from", None)
+        conn.execute("UPDATE pi_tasks SET phase='plan', state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    socket = AsyncMock()
+    monkeypatch.setattr(dispatcher_module, "pi_worker_transport",
+                        SimpleNamespace(socket=socket, capabilities=frozenset({"cleanup"}), active=lambda run_id: False))
+    asyncio.run(dispatcher.send_pending_cleanup(task["id"]))
+    socket.send_json.assert_not_awaited()
+
+
+def test_v2_pending_cleanup_done_without_merge_is_cleared(client, harness, monkeypatch):
+    task = create(client)
+    phase(client, task, "dispatch")
+    worktree = f"/srv/worktrees/pi-task-{task['id']}"
+    with cleanup_socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report_with_checkpoint(worker, assignment, FIRST, worktree)
+        done = phase(client, task, "done")
+    assert done["pi"]["phase"] == "done"
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET cleanup_pending=1, cleanup_head=? WHERE id=?", (FIRST, task["id"]))
+    socket = AsyncMock()
+    monkeypatch.setattr(dispatcher_module, "pi_worker_transport",
+                        SimpleNamespace(socket=socket, capabilities=frozenset({"cleanup"}), active=lambda run_id: False))
+    asyncio.run(dispatcher.send_pending_cleanup(task["id"]))
+    socket.send_json.assert_not_awaited()
+    with connect() as conn:
+        row = conn.execute("SELECT cleanup_pending, cleanup_head FROM tasks WHERE id=?", (task["id"],)).fetchone()
+    assert row["cleanup_pending"] == 0
+    assert row["cleanup_head"] is None
+
+
+def test_v2_cleanup_ignores_foreign_task_and_branch(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    requested = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert requested.status_code == 202, requested.text
+    with cleanup_socket(client) as worker:
+        message = worker.receive_json()
+        assert message["type"] == "CLEANUP_WORKTREE"
+        worker.send_json({"type": "WORKTREE_CLEANED", "task_id": task["id"] + 1,
+                          "branch_name": task["branch_name"]})
+        worker.send_json({"type": "WORKTREE_CLEANED", "task_id": task["id"],
+                          "branch_name": "feat/task-999"})
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["cleanup_pending"] is True
+    assert view["pi"]["worktree_cleaned"] is False
+
+
+def test_v2_control_cleanup_refuses_done_without_merge(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    worktree = f"/srv/worktrees/pi-task-{task['id']}"
+    with cleanup_socket(client) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = worker.receive_json()
+        harness.remote[task["branch_name"]] = FIRST
+        report_with_checkpoint(worker, assignment, FIRST, worktree)
+        done = phase(client, task, "done")
+    assert done["pi"]["phase"] == "done"
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["controls"]["cleanup"]["reason"] == "PR не влит"
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "cleanup", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 409, result.text
+    assert "PR не влит" in result.json()["detail"]
+
+
+def test_v2_control_cleanup_refuses_active_job(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    pi_route.pi_workflow.jobs[task["id"]] = object()
+    try:
+        result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+        assert result.status_code == 409, result.text
+        assert "Pi task is still active" in result.json()["detail"]
+    finally:
+        pi_route.pi_workflow.jobs.pop(task["id"], None)
+
+
+def test_v2_control_cleanup_refuses_active_worker_run(client, harness, monkeypatch):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["run_id"] = "1" * 32
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    monkeypatch.setattr(pi_worker_transport, "active", lambda run_id: run_id == "1" * 32)
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "cleanup", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 409, result.text
+    assert "Worker operation has not settled" in result.json()["detail"]
+
+
+def test_v2_control_cleanup_refuses_already_cleaned(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["worktree_cleaned"] = True
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["controls"]["cleanup"]["reason"] == "Worktree уже очищен"
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "cleanup", "checkpoint": view["pi"]["checkpoint"]})
+    assert result.status_code == 409, result.text
+    assert "Worktree уже очищен" in result.json()["detail"]
+
+
+def test_v2_cleanup_success_resets_on_restart_and_allows_cleanup_again(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    detail = client.get(f"/api/tasks/{task['id']}").json()
+    requested = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "cleanup", "checkpoint": detail["pi"]["checkpoint"]})
+    assert requested.status_code == 202, requested.text
+    with cleanup_socket(client) as worker:
+        message = worker.receive_json()
+        assert message["type"] == "CLEANUP_WORKTREE"
+        worker.send_json({**message, "type": "WORKTREE_CLEANED"})
+    cleaned = client.get(f"/api/tasks/{task['id']}").json()
+    assert cleaned["pi"]["worktree_cleaned"] is True
+
+    restart = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "restart", "checkpoint": cleaned["pi"]["checkpoint"]})
+    assert restart.status_code == 202, restart.text
+    assert restart.json() == {"action": "restart", "status": "restarted"}
+    replanned = client.get(f"/api/tasks/{task['id']}").json()
+    assert replanned["pi"]["phase"] == "plan"
+    assert replanned["pi"]["worktree_cleaned"] is False
+    assert replanned["pi"]["cleanup_error"] is None
+
+    queued_again = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped_again = client.post(f"/api/tasks/{task['id']}/pi/control",
+                                json={"action": "stop", "checkpoint": queued_again["pi"]["checkpoint"]})
+    assert stopped_again.status_code == 202, stopped_again.text
+    view = client.get(f"/api/tasks/{task['id']}").json()
+    assert view["pi"]["controls"]["cleanup"]["enabled"] is True
+    assert view["pi"]["controls"]["cleanup"]["kind"] == "immediate"
+
+
+def test_v2_delete_requires_inactive_cleaned_pi_task(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    stopped = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": queued["pi"]["checkpoint"]})
+    assert stopped.status_code == 202, stopped.text
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["run_id"] = "1" * 32
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    response = client.delete(f"/api/tasks/{task['id']}")
+    assert response.status_code == 409
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["worktree_cleaned"] = True
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+    response = client.delete(f"/api/tasks/{task['id']}")
+    assert response.status_code == 204, response.text
+    with connect() as conn:
+        assert conn.execute("SELECT 1 FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM tasks WHERE id=?", (task["id"],)).fetchone() is None
+
+
+def test_send_pending_cleanup_routes_pi_to_transport_and_continues_past_offline_legacy_hub(client, harness, monkeypatch):
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        legacy = client.post("/api/tasks", json={"title": "Legacy cleanup"}).json()
+        pi_task = create(client)
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET cleanup_pending=1, worktree_path=NULL, cleanup_head=NULL WHERE id IN (?, ?)",
+                     (legacy["id"], pi_task["id"]))
+        conn.execute("UPDATE pi_tasks SET phase='stopped' WHERE task_id=?", (pi_task["id"],))
+    hub_send = AsyncMock(return_value=False)
+    transport_socket = AsyncMock()
+    monkeypatch.setattr(dispatcher_module, "hub", SimpleNamespace(send=hub_send))
+    monkeypatch.setattr(dispatcher_module, "pi_worker_transport",
+                        SimpleNamespace(socket=transport_socket, capabilities=frozenset({"cleanup"}),
+                                        active=lambda run_id: False))
+    asyncio.run(dispatcher.send_pending_cleanup())
+    legacy_message = hub_send.await_args.args[0]
+    assert legacy_message["type"] == "CLEANUP_WORKTREE"
+    assert legacy_message["task_id"] == legacy["id"]
+    assert "pi" not in legacy_message
+    pi_message = transport_socket.send_json.await_args.args[0]
+    assert pi_message["type"] == "CLEANUP_WORKTREE"
+    assert pi_message["task_id"] == pi_task["id"]
+    assert pi_message["pi"] is True

@@ -8,7 +8,7 @@ export const canStartPipeline = (task: Task) =>
 export const canPausePipeline = (task: Task) =>
   ['queued', 'running', 'waiting_worker'].includes(task.status);
 
-export type PiControlAction = 'continue' | 'stop' | 'restart';
+export type PiControlAction = 'continue' | 'stop' | 'restart' | 'cleanup';
 export const piControl = (taskId: number, action: PiControlAction, checkpoint?: string | null) =>
   api<{ action: string; status: string }>(`/tasks/${taskId}/pi/control`, {
     method: 'POST',

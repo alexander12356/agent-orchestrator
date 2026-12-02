@@ -340,8 +340,26 @@ def update_task(task_id: int, data: TaskUpdate) -> dict[str, Any]:
 def delete_task(task_id: int) -> None:
     get_task(task_id)
     with transaction() as conn:
-        require_legacy(task_id, conn)
+        pi_state = conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+        if pi_state is None:
+            require_legacy(task_id, conn)
+        else:
+            if task_id in pi_workflow.jobs:
+                raise HTTPException(409, "Pi task is still active")
+            state = json.loads(pi_state["state"])
+            task = conn.execute(
+                "SELECT cleanup_pending, worktree_path FROM tasks WHERE id=?", (task_id,),
+            ).fetchone()
+            if task["cleanup_pending"] or task["worktree_path"] is not None:
+                raise HTTPException(409, "Сначала очистите worktree")
+            if "run_id" in state and not state.get("worktree_cleaned"):
+                raise HTTPException(409, "Сначала очистите worktree")
         conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+    pi_workflow.subagents.pop(task_id, None)
+    pi_workflow.roots.pop(task_id, None)
+    pi_workflow.server_run.pop(task_id, None)
+    pi_workflow.rosters.pop(task_id, None)
+    pi_workflow.stops.pop(task_id, None)
     shutil.rmtree(settings.storage_dir / "tasks" / str(task_id), ignore_errors=True)
 
 
@@ -737,8 +755,12 @@ async def pi_worker_socket(websocket: WebSocket, authorization: str | None = Hea
         return
     try:
         pi_workflow.schedule()
+        await dispatcher.send_pending_cleanup()
         while True:
-            pi_worker_transport.receive(websocket, await websocket.receive_json())
+            message = await websocket.receive_json()
+            if isinstance(message, dict) and message.get("type") in ("WORKTREE_CLEANED", "WORKTREE_CLEANUP_FAILED"):
+                pi_workflow.worktree_cleaned(message)
+            pi_worker_transport.receive(websocket, message)
     except WebSocketDisconnect:
         pass
     finally:

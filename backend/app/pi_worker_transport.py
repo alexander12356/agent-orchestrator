@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from .pi_worker_protocol import (
-    ACK, ASSIGN, CAPABILITIES, PROGRESS, QUESTION, RESULT, ROSTER, SHA, TIMEOUT_CHECKPOINTED,
+    ACK, ASSIGN, ASSIGN_CAPABILITIES, CAPABILITIES, PROGRESS, QUESTION, RESULT, ROSTER, SHA, TIMEOUT_CHECKPOINTED,
     VERSION, correlation, parse_capabilities, valid_assignment, valid_progress, valid_questions,
     valid_safe_link,
 )
@@ -258,7 +258,7 @@ class PiWorkerTransport:
                 raise ValueError("Pi Unity resume must reuse the prior run_id")
             request["prior_run"] = prior_run
             request["prior_request_id"] = prior_request_id
-        accept = sorted(self.capabilities & CAPABILITIES)
+        accept = sorted(self.capabilities & ASSIGN_CAPABILITIES)
         if accept:
             request["accept"] = accept
         if not valid_assignment(request) or timeout <= 0:

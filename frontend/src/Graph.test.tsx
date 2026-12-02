@@ -424,6 +424,7 @@ it('shows Pi v2 stage controls with honest disabled reasons', () => {
         stop: { enabled: true, kind: 'deferred', reason: 'Planning will stop at the next safe boundary' },
         continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
         restart: { enabled: false, kind: null, reason: 'Restart is not available for this phase' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },
       stopping: false,
     },
@@ -436,6 +437,8 @@ it('shows Pi v2 stage controls with honest disabled reasons', () => {
   expect(screen.getByRole('button', { name: 'Продолжить' })).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Перезапустить' })).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Продолжить' })).toHaveAttribute('title', 'Continue is not available for this phase');
+  expect(screen.getByRole('button', { name: 'Очистить worktree' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Очистить worktree' })).toHaveAttribute('title', 'Очистка недоступна для этой фазы');
 });
 
 it('offers resume from saved files for a verified Unity timeout checkpoint', async () => {
@@ -454,6 +457,7 @@ it('offers resume from saved files for a verified Unity timeout checkpoint', asy
         // types.ts does not list it yet, so the literal is cast for the fixture.
         continue: { enabled: true, kind: 'worker_timeout_resume' as unknown as PiControls['continue']['kind'], reason: null },
         restart: { enabled: false, kind: null, reason: 'Use Continue to resume the confirmed timeout checkpoint' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },
     },
   };
@@ -494,6 +498,7 @@ it('keeps the generic continue control and the backend explanation for a plain U
         stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
         continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
         restart: { enabled: true, kind: 'replan', reason: null },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },
     },
   };
@@ -544,6 +549,7 @@ it('stops a Pi v2 stage and reloads after the control call', async () => {
         stop: { enabled: true, kind: 'deferred', reason: 'Planning will stop at the next safe boundary' },
         continue: { enabled: false, kind: null, reason: null },
         restart: { enabled: false, kind: null, reason: null },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },
       stopping: false,
     },
@@ -562,6 +568,90 @@ it('stops a Pi v2 stage and reloads after the control call', async () => {
     body: JSON.stringify({ action: 'stop', checkpoint: 'cp-1' }),
   }));
   expect(reload).toHaveBeenCalled();
+});
+
+it('requests Pi worktree cleanup after operator confirmation', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const confirm = vi.fn(() => true);
+  vi.stubGlobal('confirm', confirm);
+  const task: Task = {
+    id: 30, title: 'Pi v2 cleanup', status: 'needs_human', current_stage: 0, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-30', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-02T00:00:00Z',
+    hold_reason: 'Stopped by operator',
+    pi: {
+      phase: 'stopped', route_version: 2, server_agents: [], worker_agents: [], checkpoint: 'cp-clean',
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
+        continue: { enabled: false, kind: null, reason: 'Worktree удалён' },
+        restart: { enabled: true, kind: 'replan', reason: null },
+        cleanup: { enabled: true, kind: 'immediate', reason: null },
+      },
+      cleanup_pending: false,
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'cleanup', status: 'requested' }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify} workerHealth={{ worker_online: true, pi_worker_online: true }}/>);
+
+  const cleanupButton = screen.getByRole('button', { name: 'Очистить worktree' });
+  expect(cleanupButton).toBeEnabled();
+  fireEvent.click(cleanupButton);
+  expect(confirm).toHaveBeenCalledWith('Удаляются worktree, локальная и удалённая ветка и журналы; необъединённые коммиты будут потеряны.');
+
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Очистка worktree запрошена'));
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/30/pi/control', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ action: 'cleanup', checkpoint: 'cp-clean' }),
+  }));
+  expect(reload).toHaveBeenCalled();
+});
+
+it('tells the operator a Pi cleanup is queued while the worker is offline', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal('confirm', vi.fn(() => true));
+  const task: Task = {
+    id: 31, title: 'Pi v2 cleanup offline', status: 'needs_human', current_stage: 0, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-31', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-02T00:00:00Z',
+    hold_reason: 'Stopped by operator',
+    pi: {
+      phase: 'stopped', route_version: 2, server_agents: [], worker_agents: [], checkpoint: 'cp-clean',
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
+        continue: { enabled: false, kind: null, reason: 'Worktree удалён' },
+        restart: { enabled: true, kind: 'replan', reason: null },
+        cleanup: { enabled: true, kind: 'immediate', reason: null },
+      },
+      cleanup_pending: false,
+    },
+  };
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'cleanup', status: 'requested' }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={notify} workerHealth={{ worker_online: true, pi_worker_online: false }}/>);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Очистить worktree' }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Очистка worktree запрошена; будет выполнена при подключении Pi Worker'));
+});
+
+it('shows the full Pi cleanup error from the worker', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 32, title: 'Pi v2 cleanup error', status: 'needs_human', current_stage: 0, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-32', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-02T00:00:00Z',
+    hold_reason: 'Stopped by operator',
+    pi: {
+      phase: 'stopped', route_version: 2, server_agents: [], worker_agents: [],
+      cleanup_error: 'В worktree есть незакоммиченные изменения; очистите вручную на хосте воркера',
+    },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  expect(screen.getByText('В worktree есть незакоммиченные изменения; очистите вручную на хосте воркера')).toBeInTheDocument();
 });
 
 it('shows the Pi v2 stop reason with a readable Russian label for a known worker failure', () => {

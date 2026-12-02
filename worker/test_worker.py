@@ -110,6 +110,123 @@ def test_merge_cleanup_removes_git_worktree_and_both_branches(tmp_path):
     assert not git("ls-remote", "--heads", "origin", branch)
 
 
+def test_pi_cleanup_uses_pi_task_directory_and_removes_task_journals(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    origin = tmp_path / "origin.git"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
+
+    git("init", "--bare", str(origin))
+    git("init", "-b", "main")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", str(origin))
+    worker = make_worker(tmp_path)
+    worker.repo = repo
+    branch = "Agent-Orchestrator/task-23"
+    path = worker.worktrees / "pi-task-23"
+    git("worktree", "add", "-b", branch, str(path))
+    git("push", "origin", branch)
+
+    runs = worker.worktrees / ".pi-runs"
+    runs.mkdir(parents=True)
+    (runs / "run-a.json").write_text(json.dumps({"task_id": 23, "run_id": "run-a"}), encoding="utf-8")
+    (runs / "run-a.tmp").write_text("tmp", encoding="utf-8")
+    (runs / "run-a-unity.log").write_text("unity", encoding="utf-8")
+    (runs / "run-a-blocked-paths.txt").write_text("blocked", encoding="utf-8")
+    (runs / "run-other.json").write_text(json.dumps({"task_id": 24, "run_id": "run-other"}), encoding="utf-8")
+
+    message = {"type": "CLEANUP_WORKTREE", "pi": True, "task_id": 23, "branch_name": branch,
+               "worktree_path": str(path), "head_sha": git("rev-parse", branch)}
+    asyncio.run(worker.cleanup(message))
+    assert not path.exists()
+    assert not git("branch", "--list", branch)
+    assert not git("ls-remote", "--heads", "origin", branch)
+    assert not (runs / "run-a.json").exists()
+    assert not (runs / "run-a.tmp").exists()
+    assert not (runs / "run-a-unity.log").exists()
+    assert not (runs / "run-a-blocked-paths.txt").exists()
+    assert (runs / "run-other.json").exists()
+
+
+def test_pi_cleanup_keeps_everything_when_worktree_is_dirty(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    origin = tmp_path / "origin.git"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
+
+    git("init", "--bare", str(origin))
+    git("init", "-b", "main")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", str(origin))
+    worker = make_worker(tmp_path)
+    worker.repo = repo
+    branch = "Agent-Orchestrator/task-23"
+    path = worker.worktrees / "pi-task-23"
+    git("worktree", "add", "-b", branch, str(path))
+    git("push", "origin", branch)
+    runs = worker.worktrees / ".pi-runs"
+    runs.mkdir(parents=True)
+    journal = runs / "run-a.json"
+    journal.write_text(json.dumps({"task_id": 23, "run_id": "run-a"}), encoding="utf-8")
+    (path / "draft.txt").write_text("dirty", encoding="utf-8")
+
+    message = {"type": "CLEANUP_WORKTREE", "pi": True, "task_id": 23, "branch_name": branch,
+               "worktree_path": str(path), "head_sha": git("rev-parse", branch)}
+    with pytest.raises(RuntimeError, match="незакоммиченные изменения"):
+        asyncio.run(worker.cleanup(message))
+    assert path.exists()
+    assert (path / "draft.txt").exists()
+    assert journal.exists()
+    assert git("ls-remote", "--heads", "origin", branch)
+
+
+def test_pi_cleanup_deletes_stale_local_branch_so_the_task_can_be_rerun(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    origin = tmp_path / "origin.git"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
+
+    git("init", "--bare", str(origin))
+    git("init", "-b", "main")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", str(origin))
+    worker = make_worker(tmp_path)
+    worker.repo = repo
+    branch = "Agent-Orchestrator/task-23"
+    path = worker.worktrees / "pi-task-23"
+    git("branch", branch)
+
+    message = {"type": "CLEANUP_WORKTREE", "pi": True, "task_id": 23, "branch_name": branch,
+               "worktree_path": str(path), "head_sha": git("rev-parse", branch)}
+    asyncio.run(worker.cleanup(message))
+    assert not git("branch", "--list", branch)
+    assert not path.exists()
+    # A fresh Pi run must be able to create the same branch/worktree again.
+    git("worktree", "add", "-b", branch, str(path))
+    assert path.exists()
+
+
+def test_cleanup_pi_journals_ignores_broken_json(tmp_path):
+    worker = make_worker(tmp_path)
+    runs = worker.worktrees / ".pi-runs"
+    runs.mkdir(parents=True)
+    broken = runs / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    good = runs / "good.json"
+    good.write_text(json.dumps({"task_id": 7, "run_id": "good"}), encoding="utf-8")
+
+    worker.cleanup_pi_journals(7)
+
+    assert broken.exists()
+    assert not good.exists()
+
+
 def test_unity_command_uses_windows_project_and_log_paths(tmp_path):
     worker = make_worker(tmp_path)
     worker.unity = 'Unity.exe'
@@ -940,6 +1057,61 @@ def test_pi_socket_ignores_legacy_and_cancels_local_job_on_disconnect(tmp_path, 
         worker.assign.assert_not_awaited()
         worker.assign_pi.assert_awaited_once_with(request)
         assert stopped.is_set()
+        assert worker.websocket is None
+
+    asyncio.run(scenario())
+
+
+def test_pi_socket_handles_cleanup_and_rejects_cleanup_of_active_assignment(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path, unity="unity",
+                                                    pi_config=module.PiConfig()))
+        worker.send = AsyncMock()
+        worker.cleanup = AsyncMock()
+        started = asyncio.Event()
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex, request_id=uuid4().hex,
+                       branch_name="Agent-Orchestrator/task-1", approved_plan="plan", review_notes="")
+        cleanup = dict(type="CLEANUP_WORKTREE", pi=True, task_id=1,
+                       branch_name="Agent-Orchestrator/task-1", worktree_path=None)
+
+        async def assign_pi(message):
+            assert message == request
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                pass
+
+        class Socket:
+            subprotocol = module.PI_SUBPROTOCOL
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def __aiter__(self):
+                yield json.dumps(cleanup)
+                yield json.dumps(request)
+                await asyncio.wait_for(started.wait(), timeout=1)
+                yield json.dumps(cleanup)
+
+        def connect(url, *, additional_headers, subprotocols, ping_interval):
+            assert url == "ws://example/ws/worker/pi-v1"
+            assert subprotocols == [module.PI_SUBPROTOCOL]
+            return Socket()
+
+        worker.assign_pi = AsyncMock(side_effect=assign_pi)
+        monkeypatch.setattr(module.websockets, "connect", connect)
+        await worker.connect_pi()
+        worker.cleanup.assert_awaited_once_with(cleanup)
+        types = [call.args[0]["type"] for call in worker.send.await_args_list]
+        assert types == ["WORKTREE_CLEANED", "WORKTREE_CLEANUP_FAILED"]
         assert worker.websocket is None
 
     asyncio.run(scenario())

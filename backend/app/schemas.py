@@ -76,7 +76,7 @@ class PiResume(BaseModel):
 
 
 class PiControl(BaseModel):
-    action: Literal["continue", "stop", "restart"]
+    action: Literal["continue", "stop", "restart", "cleanup"]
     checkpoint: str | None = None
 
 

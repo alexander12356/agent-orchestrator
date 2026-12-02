@@ -12,13 +12,20 @@ QUESTION = "PI_UNITY_QUESTION"
 PROGRESS = "PI_UNITY_PROGRESS"
 TIMEOUT_CHECKPOINTED = "timeout_checkpointed"
 ACK = "PI_UNITY_ACK"
+CLEANUP = "CLEANUP_WORKTREE"
+CLEANED = "WORKTREE_CLEANED"
+CLEANUP_FAILED = "WORKTREE_CLEANUP_FAILED"
+MAX_CLEANUP_ERROR_LEN = 500
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|feat/task-\d+)")
 
 # Additive v2 worker capabilities. The Worker advertises the ones it implements
 # via ``X-Pi-Worker-Capabilities``; the server only sends/accepts the matching
 # message types and never enables them for legacy v1 Workers.
-CAPABILITIES = frozenset({"question", "progress", TIMEOUT_CHECKPOINTED})
+CAPABILITIES = frozenset({"question", "progress", TIMEOUT_CHECKPOINTED, "cleanup"})
+# ``cleanup`` is a server-to-worker request capability, not an assignment
+# capability; assignments must never advertise or require it.
+ASSIGN_CAPABILITIES = CAPABILITIES - {"cleanup"}
 PROGRESS_PHASES = frozenset({"prepare", "pi", "unity", "commit", "push", "question"})
 MAX_QUESTIONS = 20
 MAX_QUESTION_LEN = 2000
@@ -62,8 +69,8 @@ def parse_capabilities(value):
 
 
 def valid_accept(value):
-    return (isinstance(value, list) and 1 <= len(value) <= len(CAPABILITIES)
-            and all(isinstance(item, str) and item in CAPABILITIES for item in value)
+    return (isinstance(value, list) and 1 <= len(value) <= len(ASSIGN_CAPABILITIES)
+            and all(isinstance(item, str) and item in ASSIGN_CAPABILITIES for item in value)
             and len(set(value)) == len(value))
 
 
@@ -89,6 +96,19 @@ def valid_id(value):
 
 def correlation(message):
     return {key: message[key] for key in ("version", "run_id", "request_id", "task_id")}
+
+
+def valid_cleanup(message):
+    return (
+        isinstance(message, dict) and message.get("type") == CLEANUP
+        and message.get("pi") is True
+        and type(message.get("task_id")) is int and message["task_id"] > 0
+        and isinstance(message.get("branch_name"), str) and TASK_BRANCH.fullmatch(message["branch_name"])
+        and (message.get("worktree_path") is None
+             or (isinstance(message["worktree_path"], str) and bool(message["worktree_path"].strip())))
+        and ("head_sha" not in message or message.get("head_sha") is None
+             or (isinstance(message["head_sha"], str) and SHA.fullmatch(message["head_sha"])))
+    )
 
 
 def valid_assignment(message):

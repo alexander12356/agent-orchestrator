@@ -24,10 +24,11 @@ import websockets
 # The worker can be started directly as a script from any working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.app.pi_worker_protocol import (
-    ACK as PI_ACK, MAX_QUESTIONS, MAX_QUESTION_LEN, PROGRESS as PI_PROGRESS,
+    ACK as PI_ACK, CLEANED as PI_CLEANED, CLEANUP as PI_CLEANUP, CLEANUP_FAILED as PI_CLEANUP_FAILED,
+    MAX_CLEANUP_ERROR_LEN, MAX_QUESTIONS, MAX_QUESTION_LEN, PROGRESS as PI_PROGRESS,
     QUESTION as PI_QUESTION, RESULT as PI_RESULT, ROSTER as PI_ROSTER, SHA as PI_SHA,
     SUBPROTOCOL as PI_SUBPROTOCOL, TIMEOUT_CHECKPOINTED as PI_TIMEOUT_CHECKPOINTED,
-    VERSION as PI_VERSION, correlation, github_repository, valid_assignment, valid_id,
+    VERSION as PI_VERSION, correlation, github_repository, valid_assignment, valid_cleanup, valid_id,
     valid_safe_link,
 )
 from pi_adapter import PiConfig, PiError, run_pi, valid_pi_session_id
@@ -131,7 +132,7 @@ def pi_question_link(guard, branch_name: str) -> str | None:
 
 
 PI_CAPABILITY_HEADER = "X-Pi-Worker-Capabilities"
-PI_CAPABILITY_TOKENS = "question,progress,timeout_checkpointed"
+PI_CAPABILITY_TOKENS = "question,progress,timeout_checkpointed,cleanup"
 PI_SOFT_STOP_GRACE = 30.0
 
 PI_IDS = ("version", "run_id", "request_id", "task_id")
@@ -1150,10 +1151,27 @@ class UnityWorker:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)
 
+    def cleanup_pi_journals(self, task_id: int) -> None:
+        """Remove all persisted Pi journals for a task after its worktree is gone."""
+        directory = self.worktrees / ".pi-runs"
+        if not directory.is_dir():
+            return
+        for journal in list(directory.glob("*.json")):
+            try:
+                data = json.loads(journal.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or data.get("task_id") != task_id:
+                continue
+            run_id = journal.stem
+            for suffix in (".json", ".tmp", "-unity.log", "-blocked-paths.txt"):
+                (directory / f"{run_id}{suffix}").unlink(missing_ok=True)
+
     async def cleanup(self, message: dict[str, Any]) -> None:
         task_id = int(message["task_id"])
         branch = message["branch_name"]
-        path = self.worktrees / f"task-{task_id}"
+        pi = message.get("pi") is True
+        path = self.worktrees / (f"pi-task-{task_id}" if pi else f"task-{task_id}")
         saved_path = message.get("worktree_path")
         if path.resolve() != path or (saved_path and Path(saved_path).resolve() != path):
             raise ValueError("Путь worktree не соответствует задаче")
@@ -1182,7 +1200,7 @@ class UnityWorker:
                 raise ValueError("Каталог задачи не зарегистрирован как Git worktree")
             status = await self.checked(["git", "status", "--porcelain", "--untracked-files=all"], path)
             if status:
-                raise RuntimeError("В worktree есть незакоммиченные изменения")
+                raise RuntimeError("В worktree есть незакоммиченные изменения; очистите вручную на хосте воркера")
 
         local_code, local_head = await self.execute(["git", "rev-parse", "--verify", "--quiet", branch_ref], self.repo)
         if local_code not in (0, 1):
@@ -1202,7 +1220,10 @@ class UnityWorker:
             await self.checked(["git", "worktree", "remove", "--force", str(path)], self.repo)
         if not local_code:
             await self.checked(["git", "branch", "-D", branch], self.repo)
-        (self.worktrees / f".task-{task_id}-publication.json").unlink(missing_ok=True)
+        if pi:
+            self.cleanup_pi_journals(task_id)
+        else:
+            (self.worktrees / f".task-{task_id}-publication.json").unlink(missing_ok=True)
 
     async def check_pi_origin(self, path: Path, guard: dict) -> None:
         for flags in (["--all"], ["--push", "--all"]):
@@ -1923,7 +1944,8 @@ class UnityWorker:
             record({**entry, "status": "pushing", "sha": sha, "checkpoint": checkpoint})
             await self.checked(["git", "push", *lease, "origin", f"{sha}:{ref}"], path)
             outcome = {"status": "completed", "sha": sha, "summary": result.text,
-                       "unity": "Unity batchmode completed successfully."}
+                       "unity": "Unity batchmode completed successfully.",
+                       "checkpoint": checkpoint}
         except Exception as exc:
             # Don't expose local Pi/Git diagnostics (which can contain credentials).
             if failure_reason == "unknown":
@@ -2184,7 +2206,8 @@ class UnityWorker:
             record({**entry, "status": "pushing", "sha": sha, "checkpoint": checkpoint})
             await self.checked(["git", "push", *lease, "origin", f"{sha}:{ref}"], path)
             outcome = {"status": "completed", "sha": sha, "summary": result.text,
-                       "unity": "Unity batchmode completed successfully."}
+                       "unity": "Unity batchmode completed successfully.",
+                       "checkpoint": checkpoint}
         except Exception as exc:
             if failure_reason == "unknown":
                 failure_reason = pi_failure_reason(exc=exc)
@@ -2245,6 +2268,22 @@ class UnityWorker:
                     message = json.loads(raw)
                     if message.get("type") == PI_ACK:
                         self.acknowledge_pi(message)
+                        continue
+                    if message.get("type") == PI_CLEANUP:
+                        if not valid_cleanup(message):
+                            continue
+                        task_id = int(message["task_id"])
+                        if job is not None and not job.done() and active_ids is not None and active_ids["task_id"] == task_id:
+                            await self.send({**message, "type": PI_CLEANUP_FAILED,
+                                             "error": "Задача ещё выполняется"})
+                            continue
+                        try:
+                            await self.cleanup(message)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            await self.send({**message, "type": PI_CLEANUP_FAILED,
+                                             "error": str(exc)[:MAX_CLEANUP_ERROR_LEN]})
+                        else:
+                            await self.send({**message, "type": PI_CLEANED})
                         continue
                     if not valid_assignment(message):
                         continue

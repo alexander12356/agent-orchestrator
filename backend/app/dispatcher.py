@@ -19,6 +19,7 @@ from .search import search_guidance
 from .telegram import notify_decision, notify_pi
 from .tracker import find_reply, integration_settings, publish_questions
 from .worker_hub import hub
+from .pi_worker_transport import pi_worker_transport
 
 
 STAGE_FILES = {
@@ -1285,10 +1286,37 @@ class Dispatcher:
         await self.start(task_id)
         self.queue_decision_notification(task_id, status)
 
+    @staticmethod
+    def _pi_cleanup_allowed(task: dict[str, Any], pi_workflow: Any) -> bool:
+        with connect() as conn:
+            row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()
+            if row is None:
+                return False
+            state = json.loads(row["state"])
+            phase = row["phase"]
+            if phase == "stopped":
+                allowed = True
+            elif phase == "done":
+                allowed = bool(task["merged_to_main"])
+            elif phase == "operator":
+                allowed = state.get("held_from") in {"plan", "plan_review", "dispatch", "submitted_timeout"}
+            else:
+                allowed = False
+            if phase == "done" and not task["merged_to_main"]:
+                conn.execute("UPDATE tasks SET cleanup_pending=0, cleanup_head=NULL WHERE id=?", (task["id"],))
+            if not allowed:
+                return False
+            if task["id"] in pi_workflow.jobs or pi_worker_transport.active(state.get("run_id")):
+                return False
+            return True
+
     async def send_pending_cleanup(self, task_id: int | None = None) -> None:
+        from .pi_route import pi_workflow
+
         with connect() as conn:
             pending = conn.execute(
-                "SELECT id, branch_name, worktree_path, cleanup_head FROM tasks "
+                "SELECT id, branch_name, worktree_path, cleanup_head, merged_to_main, "
+                "(SELECT 1 FROM pi_tasks WHERE task_id=tasks.id) AS pi FROM tasks "
                 "WHERE cleanup_pending=1 AND (? IS NULL OR id=?) ORDER BY id",
                 (task_id, task_id),
             ).fetchall()
@@ -1301,8 +1329,18 @@ class Dispatcher:
             }
             if task["cleanup_head"]:
                 message["head_sha"] = task["cleanup_head"]
-            if not await hub.send(message):
-                break
+            if task["pi"]:
+                if "cleanup" not in pi_worker_transport.capabilities or pi_worker_transport.socket is None:
+                    continue
+                if not self._pi_cleanup_allowed(task, pi_workflow):
+                    continue
+                try:
+                    await pi_worker_transport.socket.send_json({**message, "pi": True})
+                except (OSError, RuntimeError):
+                    continue
+            elif not await hub.send(message):
+                # Legacy hub offline must not block pending Pi cleanups.
+                continue
 
     def worktree_cleaned(self, message: dict[str, Any]) -> None:
         with connect() as conn:
