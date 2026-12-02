@@ -34,8 +34,16 @@ result = await run_pi(checkout, prompt, config=config, on_active_agents=publish_
   не ждёт settlement. Ошибки модели и abort отражаются в `stop_reason` и `error`;
   сбои RPC/процесса и таймауты — `PiError`. Диагностика Pi может содержать данные
   задачи: не публикуйте текст исключения без проверки. При завершении stdin
-  закрывается; при зависании адаптер убивает процесс Pi, но не управляет всем
-  деревом процессов. Для жёсткой изоляции нужен supervisor.
+  закрывается; при зависании адаптер убивает процесс Pi. На POSIX при
+  `new_session=True` Pi запускается в отдельной сессии (`start_new_session`), и
+  адаптер `SIGKILL` останавливает всю группу процессов, включая осиротевшие
+  tool-процессы. На Windows жёсткую изоляцию по-прежнему обеспечивает
+  supervisor/Job Object.
+- `new_session=True` (POSIX) запускает Pi в собственной сессии: его pid становится
+  также pgid/sid. `on_process_start(pid, pgid)` вызывается сразу после spawn
+  (на Windows и при `new_session=False` — `pgid=None`). `on_session(session_id)` вызывается, когда
+  `persist_session=True` и адаптер валидировал `sessionId`/`sessionFile`. Сессии
+  хранятся штатно в `~/.pi/agent/sessions/`; `--session-dir` адаптер не передаёт.
 - `on_active_agents` получает полные снимки активного реестра по мере чтения RPC
   до результата. `on_subagents` дополнительно получает накопительные снимки
   субагентов (статус, эффективные model/thinking и собственный расход токенов)

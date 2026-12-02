@@ -140,6 +140,11 @@ openai-codex/gpt-6.2-sol -- "…"` с закрытым stdin. ACK `prompt` и HT
   запросом, а не начинает чтение заново. `{"replan":true}` выбрасывает эту
   сессию и планирует с новой. Сессия привязана к живому каталогу в `/tmp`;
   если его уже нет, продолжение той же сессии невозможно.
+- Таймаут Unity Pi (`timeout_checkpointed`) сохраняет `pi_session` в журнале;
+  Continue после таймаута продолжает **ту же** сессию Pi в том же worktree.
+  Журнал `pi_running` на POSIX содержит `process` (pid/pgid/sid/starttime).
+  Resume без валидной `pi_session` отклоняется; resume не вызывает
+  `prepare_pi_worktree`/checkout/reset/clean.
 - Для `POST /api/tasks/{id}/pi/resume`: отправьте
   `{"run_id":"…","confirmed_sha":"…"}` только после подтверждения, что
   Unity успешно завершилась и именно этот SHA был опубликован. Backend

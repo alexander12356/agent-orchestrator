@@ -93,8 +93,9 @@ Windows-реализация
 `ActiveProcesses == 0` для этого exact-попытки; proof (`job_name`, `run_id`,
 `request_id`) сохраняется в `pi_timeout` checkpoint как `process_tree` и
 проверяется при Continue, без stale-bool и без сканирования имён/предков.
-Generic WSL-путь остаётся fail-closed: там гейт возвращает `None`, и
-`timeout_checkpointed` не эмитится. Сервер при получении этого статуса durable-сохраняет резервацию,
+На POSIX/WSL гейт использует записанную идентичность попытки
+(`process`: pid/pgid/sid/starttime) и `/proc`: живых членов группы он добивает
+`SIGKILL`, а при отсутствии/переиспользовании идентичности fail-closed. Сервер при получении этого статуса durable-сохраняет резервацию,
 привязывает её к prior `request_id` и отдаёт кнопку Continue ровно один раз:
 следующий `PI_UNITY_ASSIGN` использует тот же `run_id`, новый `request_id` и
 `prior_run`/`prior_request_id`; Worker атомарно consume'ит `pi_timeout` и не

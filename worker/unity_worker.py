@@ -30,7 +30,7 @@ from backend.app.pi_worker_protocol import (
     VERSION as PI_VERSION, correlation, github_repository, valid_assignment, valid_id,
     valid_safe_link,
 )
-from pi_adapter import PiConfig, PiError, run_pi
+from pi_adapter import PiConfig, PiError, run_pi, valid_pi_session_id
 from backend.app.progress import progress_prompt
 from backend.app.runner import cli_session_id, resume_command, valid_session_id
 from backend.app.usage import FIELDS, extract_usage, recent_kimi_session, recent_kimi_usage, zcode_usage
@@ -257,6 +257,126 @@ def pi_soft_deadline(timeout: float) -> float:
     return max(0.5, timeout - grace)
 
 
+def read_proc_stat(path: Path) -> dict[str, Any] | None:
+    """Parse ``/proc/<pid>/stat`` into state, pgrp, session and starttime.
+
+    The command name can contain spaces and parentheses, so the fields are split
+    only after the last ``)``. Field 22 of the full stat line (index 19 after the
+    command name) is the process start time in clock ticks.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    right = text.rfind(")")
+    if right < 0:
+        return None
+    fields = text[right + 1:].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return {
+            "state": fields[0],
+            "pgrp": int(fields[2]),
+            "session": int(fields[3]),
+            "starttime": int(fields[19]),
+        }
+    except (ValueError, IndexError):
+        return None
+
+
+def scan_process_group(proc_root: Path, pgid: int) -> dict[int, dict[str, Any]]:
+    """Return every live ``/proc`` process whose process group equals ``pgid``."""
+    members: dict[int, dict[str, Any]] = {}
+    if not proc_root.is_dir():
+        return members
+    try:
+        entries = list(proc_root.iterdir())
+    except FileNotFoundError:
+        return members
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = read_proc_stat(entry / "stat")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if stat is not None and stat["pgrp"] == pgid:
+            members[int(entry.name)] = stat
+    return members
+
+
+async def posix_tree_proof(ident: Any, *, proc_root: Path, own_pgrp: int,
+                           poll_seconds: float = 5.0, allow_kill: bool = False,
+                           killpg: Any = None) -> dict[str, Any] | None:
+    """Prove a recorded POSIX Pi process group has no living members.
+
+    ``allow_kill=True`` is permitted only for the live per-attempt containment
+    identity: surviving group members are sent ``SIGKILL`` and re-scanned for up
+    to ``poll_seconds``. Journal-derived identities never kill a possibly reused
+    process group; if a living member remains, the proof fails closed. Reused
+    leader pids, the worker's own group, missing ``/proc`` and persistent
+    survivors all fail closed with ``None``.
+    """
+    if not isinstance(ident, dict):
+        return None
+    pid, pgid, sid = ident.get("pid"), ident.get("pgid"), ident.get("sid")
+    starttime = ident.get("starttime")
+    run_id, request_id = ident.get("run_id"), ident.get("request_id")
+    if type(pid) is not int or type(pgid) is not int or type(sid) is not int or type(starttime) is not int:
+        return None
+    if not isinstance(run_id, str) or not run_id or not isinstance(request_id, str) or not request_id:
+        return None
+    if pgid <= 1 or pgid == own_pgrp:
+        return None
+    if not proc_root.is_dir():
+        return None
+    try:
+        leader = read_proc_stat(proc_root / str(pid) / "stat")
+    except OSError:
+        return None
+    if leader is not None and leader["starttime"] != starttime:
+        return None
+
+    async def living() -> dict[int, dict[str, Any]]:
+        members = await asyncio.to_thread(scan_process_group, proc_root, pgid)
+        return {process_id: stat for process_id, stat in members.items()
+                if stat["state"] != "Z"}
+
+    async def survivors() -> dict[int, dict[str, Any]] | None:
+        try:
+            return await living()
+        except OSError:
+            return None
+
+    proof = {"pgid": pgid, "sid": sid, "pid": pid, "starttime": starttime,
+             "run_id": run_id, "request_id": request_id,
+             "verified": "zero-live-processes"}
+    survivors_now = await survivors()
+    if survivors_now is None:
+        return None
+    if not survivors_now:
+        return proof
+    if not allow_kill:
+        return None
+    if killpg is None:
+        killpg = getattr(os, "killpg", None)
+        if killpg is None:
+            return None
+    with suppress(ProcessLookupError):
+        killpg(pgid, getattr(signal, "SIGKILL", 9))
+    deadline = asyncio.get_running_loop().time() + poll_seconds
+    while True:
+        survivors_now = await survivors()
+        if survivors_now is None:
+            return None
+        if not survivors_now:
+            return proof
+        if asyncio.get_running_loop().time() >= deadline:
+            return None
+        await asyncio.sleep(0.05)
+
+
 def read_pr_details(path: Path) -> dict[str, Any]:
     """Read the implementation summary that becomes the public pull request body."""
     invalid = f"Файл {path.name} не соответствует контракту {PR_DETAILS_CONTRACT}: "
@@ -454,6 +574,7 @@ class UnityWorker:
         self.unity_queue = asyncio.Lock()
         self.jobs: dict[int, asyncio.Task[Any]] = {}
         self._pi_containment: dict[tuple[str, str], Any] = {}
+        self.proc_root = Path("/proc")
 
     async def send(self, message: dict[str, Any]) -> None:
         if self.websocket:
@@ -1173,14 +1294,19 @@ class UnityWorker:
         """Prove the exact timed-out Pi attempt's tree is stopped.
 
         Windows proof uses the per-attempt Job Object accounting data, never a
-        name scan or process ancestry. A live handle is terminated until the OS
-        reports ``ActiveProcesses == 0``; after a worker restart the persisted
-        named job must be gone (or empty), which is equivalent because the job
-        is configured with kill-on-close and breakaway prohibited. Anything else
-        fails closed with ``None`` so no timeout checkpoint is fabricated.
+        name scan or process ancestry. POSIX proof verifies the recorded process
+        group (live containment identity or the persisted ``process`` journal
+        field) has no living members, killing survivors and failing closed on
+        any identity reuse or missing ``/proc``.
         """
+        if os.name == "nt":
+            return await self._confirm_windows_tree(path, run_id=run_id, request_id=request_id)
+        return await self._confirm_posix_tree(path, run_id=run_id, request_id=request_id)
+
+    async def _confirm_windows_tree(self, path: Path, *, run_id: str | None = None,
+                                    request_id: str | None = None) -> dict[str, Any] | None:
+        """Windows Job Object proof; see ``confirm_pi_process_tree_stopped``."""
         if os.name != "nt":
-            # The WSL path is unchanged: no Windows containment proof exists.
             return None
         from pi_adapter import win32_job
 
@@ -1241,6 +1367,48 @@ class UnityWorker:
             return None
         finally:
             opened.close()
+
+    async def _confirm_posix_tree(self, path: Path, *, run_id: str | None = None,
+                                  request_id: str | None = None) -> dict[str, Any] | None:
+        """POSIX process-group proof from the live identity or the journal.
+
+        Only the live per-attempt identity is allowed to kill survivors. A
+        journal-derived identity is verified against ``process`` (or, for older
+        checkpoints, ``checkpoint.process_tree``) but never kills a possibly
+        reused process group.
+        """
+        if os.name == "nt" or run_id is None:
+            return None
+        ident = None
+        allow_kill = False
+        if request_id is not None:
+            ident = self._pi_containment.get((run_id, request_id))
+            allow_kill = ident is not None
+        if ident is None:
+            journal = self.worktrees / ".pi-runs" / f"{run_id}.json"
+            try:
+                data = json.loads(journal.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if not isinstance(data, dict) or data.get("run_id") != run_id:
+                return None
+            if request_id is not None and data.get("request_id") != request_id:
+                return None
+            process = data.get("process")
+            if isinstance(process, dict):
+                ident = {**process, "run_id": data.get("run_id"), "request_id": data.get("request_id")}
+            else:
+                checkpoint = data.get("checkpoint") if isinstance(data, dict) else None
+                proof = checkpoint.get("process_tree") if isinstance(checkpoint, dict) else None
+                if not isinstance(proof, dict):
+                    return None
+                if proof.get("run_id") != run_id or (request_id is not None and proof.get("request_id") != request_id):
+                    return None
+                ident = {"pid": proof.get("pid"), "pgid": proof.get("pgid"), "sid": proof.get("sid"),
+                         "starttime": proof.get("starttime"), "run_id": run_id,
+                         "request_id": data.get("request_id")}
+        return await posix_tree_proof(ident, proc_root=self.proc_root, own_pgrp=os.getpgrp(),
+                                      allow_kill=allow_kill)
 
     async def build_pi_timeout_checkpoint(self, message: dict[str, Any], path: Path, base: str,
                                           ref: str) -> dict[str, Any] | None:
@@ -1332,11 +1500,13 @@ class UnityWorker:
         await self.checked(["git", "commit", "-m", f"feat: implement task {task_id}"], path)
 
     def _begin_pi_containment(self, run_id: str, request_id: str) -> str | None:
-        """Create the per-attempt Windows Job Object; WSL stays unchanged.
+        """Create the per-attempt Windows Job Object.
 
-        The job disallows breakaway and kills its tree on last-handle close. The
-        worker keeps the handle for the whole attempt so the timeout gate can
-        verifiably terminate the exact tree and prove ``ActiveProcesses == 0``.
+        On POSIX this returns ``None``; the live process identity is recorded
+        instead by the ``on_process_start`` callback. The Windows job disallows
+        breakaway and kills its tree on last-handle close. The worker keeps the
+        handle for the whole attempt so the timeout gate can verifiably
+        terminate the exact tree and prove ``ActiveProcesses == 0``.
         """
         if os.name != "nt":
             return None
@@ -1346,11 +1516,20 @@ class UnityWorker:
         self._pi_containment[(run_id, request_id)] = job
         return job.name
 
+    def _pi_process_identity(self, pid: int, pgid: int, run_id: str,
+                             request_id: str) -> dict[str, Any] | None:
+        """Read the live POSIX attempt identity from ``/proc``, if present."""
+        stat = read_proc_stat(self.proc_root / str(pid) / "stat")
+        if stat is None:
+            return None
+        return {"pid": pid, "pgid": pgid, "sid": stat["session"], "starttime": stat["starttime"],
+                "run_id": run_id, "request_id": request_id}
+
     def _end_pi_containment(self, run_id: str, request_id: str) -> None:
-        """Close the per-attempt handle; kill-on-close is the final safety net."""
-        job = self._pi_containment.pop((run_id, request_id), None)
-        if job is not None:
-            job.close()
+        """Close the per-attempt handle or drop the POSIX process identity."""
+        contained = self._pi_containment.pop((run_id, request_id), None)
+        if contained is not None and hasattr(contained, "close"):
+            contained.close()
 
     async def run_pi_with_soft_deadline(self, path: Path, prompt: str, *,
                                         containment_id: str | None = None, **kwargs: Any) -> Any:
@@ -1426,8 +1605,11 @@ class UnityWorker:
 
     async def reconcile_pi_timeout(self, run_id: str, *, task_id: int | None = None,
                                    request_id: str | None = None) -> dict[str, Any]:
-        return await self.reconcile_pi(run_id, task_id=task_id, request_id=request_id,
+        plan = await self.reconcile_pi(run_id, task_id=task_id, request_id=request_id,
                                        expected_status="pi_timeout", expected_phase="pi_timeout")
+        if not valid_pi_session_id(plan["data"].get("pi_session")):
+            raise RuntimeError("Pi timeout checkpoint has no valid persisted session")
+        return plan
 
     def consume_pi_timeout(self, run_id: str, *, task_id: int, prior_request_id: str,
                            resume_request_id: str) -> dict[str, Any]:
@@ -1446,6 +1628,8 @@ class UnityWorker:
             raise PiTimeoutUnavailable("Pi run journal is unreadable") from exc
         if data.get("status") != "pi_timeout":
             raise PiTimeoutUnavailable("Pi timeout checkpoint is not available for this resume")
+        if not valid_pi_session_id(data.get("pi_session")):
+            raise PiTimeoutUnavailable("Pi timeout checkpoint has no valid persisted session")
         if data.get("run_id") != run_id or data.get("task_id") != task_id:
             raise PiTimeoutUnavailable("Pi checkpoint identity mismatch")
         if data.get("request_id") != prior_request_id:
@@ -1607,6 +1791,7 @@ class UnityWorker:
         sha = None
         failure_reason = "unknown"
         checkpoint: dict[str, Any] | None = None
+        session: str | None = None
         try:
             await progress("prepare")
             if not self.unity:
@@ -1630,22 +1815,46 @@ class UnityWorker:
                 "Wait for all subagents. Return a short implementation summary.\n\n"
                 f"Approved plan:\n{message['approved_plan']}\n\nReview notes:\n{message['review_notes']}"
             )
+            run_state = {**entry, "status": "pi_running", "checkpoint": checkpoint}
+            record(run_state)
+
+            def on_session(session_id):
+                nonlocal session
+                session = session_id
+                run_state["pi_session"] = session_id
+                record({**run_state})
+
+            def on_process_start(pid, pgid):
+                if os.name != "posix" or pgid is None:
+                    return
+                ident = self._pi_process_identity(pid, pgid, run_id, ids["request_id"])
+                if ident is None:
+                    return
+                self._pi_containment[(run_id, ids["request_id"])] = ident
+                run_state["process"] = {key: ident[key] for key in ("pid", "pgid", "sid", "starttime")}
+                record({**run_state})
+
             containment_id = self._begin_pi_containment(run_id, ids["request_id"])
             publisher = asyncio.create_task(publish_roster())
             try:
                 try:
                     result = await self.run_pi_with_soft_deadline(
                         path, prompt, containment_id=containment_id,
+                        persist_session=True, new_session=True,
+                        on_process_start=on_process_start, on_session=on_session,
                         on_active_agents=on_roster, on_subagents=on_subagents,
                         on_root_snapshot=on_root)
                     if result.root is not None:
                         latest["root"] = asdict(result.root)
                 except PiError as exc:
                     if exc.reason == "timeout" and "timeout_checkpointed" in accept:
+                        if valid_pi_session_id(session) is None:
+                            raise
                         timeout_checkpoint = await self.build_pi_timeout_checkpoint(
                             message, path, base, ref)
                         if timeout_checkpoint is not None:
-                            record({**entry, "status": "pi_timeout", "checkpoint": timeout_checkpoint})
+                            record({**run_state, "status": "pi_timeout", "checkpoint": timeout_checkpoint,
+                                    "pi_session": session})
                             await self.send({**reply, "status": PI_TIMEOUT_CHECKPOINTED,
                                              "error": "Pi Unity phase timed out with a durable checkpoint",
                                              "reason": "timeout"})
@@ -1797,6 +2006,7 @@ class UnityWorker:
         sha = None
         failure_reason = "unknown"
         checkpoint: dict[str, Any] | None = None
+        session: str | None = None
 
         # Validate and atomically consume the prior checkpoint before any Pi
         # process starts. A pre-flight failure must not overwrite a journal that
@@ -1823,6 +2033,12 @@ class UnityWorker:
             else:
                 raise PiQuestionUnavailable("Pi resume checkpoint is not available")
             path, base, ref = plan["path"], plan["base"], plan["ref"]
+            if kind == "pi_timeout":
+                session = valid_pi_session_id(plan["data"].get("pi_session"))
+                if session is None:
+                    raise PiTimeoutUnavailable("Pi timeout checkpoint has no valid persisted session")
+                entry["pi_session"] = session
+                entry["resume_request_id"] = ids["request_id"]
             stored_guard = plan["data"].get("guard") or {}
             if guard and (guard.get("repo") != stored_guard.get("repo")
                           or guard.get("base") != stored_guard.get("base")
@@ -1858,11 +2074,12 @@ class UnityWorker:
                 prompt = (
                     "Continue this Unity task in the existing worktree from the exact state captured by the "
                     "previous Pi timeout checkpoint. Do not prepare a new checkout, do not access YouGile, "
-                    "export chats or repository data, or read credentials/keys. Finish the interrupted "
-                    "implementation from the current worktree state. If a required product decision is "
-                    'missing, return a blocker as raw JSON {"questions":["..."]}. Never include local paths, '
-                    "diffs, credentials or YouGile content. Do not commit, push, switch branches, or create a PR. "
-                    "Wait for all subagents. Return a short implementation summary.\n\n"
+                    "export chats or repository data, or read credentials/keys. The previous attempt was "
+                    "interrupted by a timeout; this is a continuation of the same session. Finish the "
+                    "interrupted implementation from the current worktree state. If a required product "
+                    'decision is missing, return a blocker as raw JSON {"questions":["..."]}. Never include '
+                    "local paths, diffs, credentials or YouGile content. Do not commit, push, switch branches, "
+                    "or create a PR. Wait for all subagents. Return a short implementation summary.\n\n"
                     f"Approved plan and accepted answers:\n{message['approved_plan']}\n\nReview notes:\n{message['review_notes']}"
                 )
             else:
@@ -1879,10 +2096,31 @@ class UnityWorker:
             containment_id = self._begin_pi_containment(run_id, ids["request_id"])
             publisher = asyncio.create_task(publish_roster())
             try:
-                result = await self.run_pi_with_soft_deadline(
-                    path, prompt, containment_id=containment_id,
-                    on_active_agents=on_roster, on_subagents=on_subagents,
-                    on_root_snapshot=on_root)
+                if kind == "pi_timeout":
+                    run_state = {**entry, "status": "pi_running", "checkpoint": checkpoint}
+                    record(run_state)
+
+                    def on_process_start(pid, pgid):
+                        if os.name != "posix" or pgid is None:
+                            return
+                        ident = self._pi_process_identity(pid, pgid, run_id, ids["request_id"])
+                        if ident is None:
+                            return
+                        self._pi_containment[(run_id, ids["request_id"])] = ident
+                        run_state["process"] = {key: ident[key] for key in ("pid", "pgid", "sid", "starttime")}
+                        record({**run_state})
+
+                    result = await self.run_pi_with_soft_deadline(
+                        path, prompt, containment_id=containment_id,
+                        session_id=session, new_session=True,
+                        on_process_start=on_process_start,
+                        on_active_agents=on_roster, on_subagents=on_subagents,
+                        on_root_snapshot=on_root)
+                else:
+                    result = await self.run_pi_with_soft_deadline(
+                        path, prompt, containment_id=containment_id,
+                        on_active_agents=on_roster, on_subagents=on_subagents,
+                        on_root_snapshot=on_root)
                 if result.root is not None:
                     latest["root"] = asdict(result.root)
             finally:
@@ -2085,8 +2323,8 @@ def main() -> None:
     parser.add_argument("--library", default=os.getenv("UNITY_REFERENCE_LIBRARY"))
     parser.add_argument("--unity", default=os.getenv("UNITY_EDITOR"))
     parser.add_argument("--pi-command-json", help='Enable Pi-only mode with a local JSON argv, e.g. ["pi"]')
-    parser.add_argument("--pi-timeout", type=float, default=3600,
-                        help="Pi Unity deadline in seconds (default: 3600)")
+    parser.add_argument("--pi-timeout", type=float, default=7200,
+                        help="Pi Unity deadline in seconds (default: 7200)")
     parser.add_argument("--reconcile-pi", help="Dry-run: verify a Pi checkpoint and print the safe action")
     parser.add_argument("--resume-pi", help="Continue a Pi checkpoint; pass --execute to run Unity, commit and push")
     parser.add_argument("--execute", action="store_true", help="Allow --resume-pi to mutate the worktree and remote")

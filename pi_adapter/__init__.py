@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -102,6 +103,11 @@ _UNITY_REQUEST = "orchestrator.unity.run.v1"
 _SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
+def valid_pi_session_id(value) -> str | None:
+    """Return ``value`` when it is a valid Pi session UUID, else ``None``."""
+    return value if isinstance(value, str) and _SESSION_ID.fullmatch(value) else None
+
+
 def _parse_int(value):
     return value if type(value) is int and value >= 0 else None
 
@@ -183,11 +189,20 @@ async def run_pi(
     session_id: str | None = None,
     persist_session: bool = False,
     containment_id: str | None = None,
+    new_session: bool = False,
+    on_process_start: Callable[[int, int | None], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> PiResult:
     """Run in a trusted checkout. Roster callbacks are synchronous and must not block.
 
     The default is ephemeral. ``persist_session`` keeps a Pi session file so a later
     call can pass that ``session_id`` and continue the same conversation.
+
+    ``new_session=True`` starts Pi in its own POSIX session (``start_new_session``),
+    so ``pid == pgid == sid``; ``on_process_start(pid, pgid)`` is called immediately
+    after spawn (``pgid=None`` on Windows and when no new session was requested).
+    ``on_session(session_id)`` is called once ``persist_session=True`` produced a
+    validated session id.
 
     On Windows, ``containment_id`` is the name of a pre-created Job Object owned by
     the caller. Pi is launched through a trusted helper that assigns it to that job
@@ -219,9 +234,37 @@ async def run_pi(
             *launch_args, cwd=Path(checkout).resolve(strict=True),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
+            start_new_session=os.name == "posix" and new_session,
         )
     except OSError as exc:
         raise PiError(f"Cannot start Pi: {exc}") from exc
+    pgid = None
+    if os.name == "posix" and new_session:
+        try:
+            pgid = os.getpgid(process.pid)
+        except ProcessLookupError:
+            pgid = process.pid
+
+    def _force_kill():
+        if os.name == "posix" and new_session and pgid is not None:
+            if pgid > 1 and pgid != os.getpgrp():
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            return
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+    if on_process_start is not None:
+        try:
+            on_process_start(process.pid, pgid)
+        except Exception:
+            _force_kill()
+            raise
     stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
     assert stdin is not None and stdout is not None and stderr is not None
     diagnostics = bytearray()
@@ -364,6 +407,8 @@ async def run_pi(
                 requested_thinking = _parse_str(data.get("thinkingLevel"))
                 state_model = _parse_model(data.get("model"))
                 message_baseline = _parse_int(data.get("messageCount"))
+                if persist_session and on_session is not None:
+                    on_session(found)
                 return found if (session_id is not None or persist_session) else None
 
     async def exchange():
@@ -446,17 +491,15 @@ async def run_pi(
         async def drain_and_wait():
             await drain_stdout()
             await stderr_task
-            return await process.wait()
+            code = await process.wait()
+            _force_kill()  # POSIX new_session: clean orphaned tool processes.
+            return code
 
         drain_task = asyncio.create_task(drain_and_wait())
         try:
             return await asyncio.wait_for(asyncio.shield(drain_task), config.shutdown_timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+            _force_kill()
             try:
                 await asyncio.wait_for(asyncio.shield(drain_task), config.shutdown_timeout)
             except asyncio.TimeoutError:

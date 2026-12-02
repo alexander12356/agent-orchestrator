@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -131,3 +132,67 @@ def test_invalid_session_is_rejected_before_launch(checkout):
         run(checkout, "ok", session_id="../session")
     with pytest.raises(ValueError, match="does not start a new session"):
         run(checkout, "ok", session_id="11111111-1111-4111-8111-111111111111", persist_session=True)
+
+
+def test_run_pi_starts_a_new_session_when_requested(checkout, monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+    captured = {}
+
+    async def capture_exec(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        return await real_exec(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_exec)
+    run(checkout, "ok", new_session=True)
+    assert captured["kwargs"]["start_new_session"] is (os.name == "posix")
+
+
+def test_run_pi_reports_process_start_and_session_callbacks(checkout):
+    process = {}
+    session = {}
+    result = run(
+        checkout, "ok", persist_session=True, new_session=True,
+        on_process_start=lambda pid, pgid: process.update(pid=pid, pgid=pgid),
+        on_session=lambda session_id: session.update(id=session_id),
+    )
+    assert result.session_id == "11111111-1111-4111-8111-111111111111"
+    assert session["id"] == result.session_id
+    assert isinstance(process["pid"], int)
+    if os.name == "posix":
+        assert process["pgid"] == process["pid"]
+    else:
+        assert process["pgid"] is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+def test_run_pi_kills_the_process_group_on_posix_shutdown(checkout):
+    config = PiConfig(command=(sys.executable, str(FAKE_PI), "group"),
+                      aliases={"custom": "fake/model"}, default_alias="custom",
+                      timeout=2.0, shutdown_timeout=0.5)
+    with pytest.raises(PiError, match="deadline exceeded") as error:
+        asyncio.run(run_pi(checkout, PROMPT, config=config, new_session=True))
+    assert error.value.reason == "timeout"
+    child_pid = int((checkout / "group-child-pid").read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+def test_run_pi_timeout_stops_the_whole_group(checkout):
+    observed = {}
+    config = PiConfig(command=(sys.executable, str(FAKE_PI), "group"),
+                      aliases={"custom": "fake/model"}, default_alias="custom",
+                      timeout=2.0, shutdown_timeout=0.5)
+
+    def on_process_start(pid, pgid):
+        observed["pid"] = pid
+        observed["pgid"] = pgid
+
+    with pytest.raises(PiError, match="deadline exceeded"):
+        asyncio.run(run_pi(checkout, PROMPT, config=config, new_session=True,
+                           on_process_start=on_process_start))
+    child_pid = int((checkout / "group-child-pid").read_text(encoding="utf-8"))
+    assert observed["pgid"] == observed["pid"]
+    for pid in (observed["pid"], child_pid):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

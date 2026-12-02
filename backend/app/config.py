@@ -20,9 +20,9 @@ class Settings(BaseSettings):
     pi_command: list[str] = ["pi"]
     pi_model: str = "openai-codex/gpt-6.2-sol"
     pi_timeout: float = 2400
-    pi_unity_timeout: float = 3600
+    pi_unity_timeout: float = 7200
     pi_unity_overhead: float = 900
-    pi_worker_timeout: float = 4600
+    pi_worker_timeout: float = 8400
     pi_max_revisions: int = 3
 
     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")

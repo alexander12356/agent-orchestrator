@@ -152,7 +152,10 @@ def test_assign_pi_timeout_checkpoint_records_exact_process_tree_proof(tmp_path,
         worker.checked = AsyncMock(return_value="")
 
         async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
-                          on_root_snapshot=None, containment_id=None):
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            on_session = kwargs.get("on_session")
+            if on_session is not None:
+                on_session("11111111-1111-4111-8111-111111111111")
             raise PiError("Pi RPC deadline exceeded", reason="timeout")
 
         monkeypatch.setattr(module, "run_pi", fake_pi)

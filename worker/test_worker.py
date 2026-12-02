@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
@@ -757,7 +759,7 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         worker.send = AsyncMock()
         commands = []
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             assert path == checkout and config is worker.pi_config
             assert "approved plan body" in prompt and "review body" in prompt
             agent = ActiveAgent("one", "worker", "parent")
@@ -865,7 +867,7 @@ def test_pi_assign_reports_sanitized_reason_and_prompt_rules(tmp_path, monkeypat
         worker.send = AsyncMock()
         seen_prompt = {}
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             seen_prompt["prompt"] = prompt
             if mode == "timeout":
                 raise PiError("Pi RPC deadline exceeded", reason="timeout")
@@ -984,11 +986,182 @@ def test_guarded_pi_worker_checks_push_url_and_leases_the_approved_base(tmp_path
 def test_pi_soft_deadline_and_fingerprint_helpers(tmp_path):
     assert module.pi_soft_deadline(1800) == 1770.0
     assert module.pi_soft_deadline(10) == 9.0
+    assert module.pi_soft_deadline(7200) == 7170.0
     assert module.split_nul_paths('a\0b\0') == ['a', 'b']
     file = tmp_path / 'file.txt'
     file.write_text('data', encoding='utf-8')
     assert module.file_sha256(file) == hashlib.sha256(b'data').hexdigest()
     assert module.file_sha256(tmp_path / 'missing') is None
+
+
+def write_proc_stat(proc_root, pid, state='S', pgrp=None, session=None, starttime=1234):
+    pgrp = pid if pgrp is None else pgrp
+    session = pid if session is None else session
+    directory = proc_root / str(pid)
+    directory.mkdir(parents=True, exist_ok=True)
+    fields = [state, '1', str(pgrp), str(session), '0', '0', '0', '0', '0', '0',
+              '0', '0', '0', '0', '0', '0', '0', '0', '0', str(starttime)]
+    (directory / 'stat').write_text(f"{pid} (fake) {' '.join(fields)}\n", encoding='utf-8')
+
+
+def posix_ident(run_id='r' * 32, request_id='q' * 32, pid=10, pgid=10, sid=10, starttime=1234):
+    return {'pid': pid, 'pgid': pgid, 'sid': sid, 'starttime': starttime,
+            'run_id': run_id, 'request_id': request_id}
+
+
+def test_read_proc_stat_parses_comm_with_parens_and_spaces(tmp_path):
+    stat = tmp_path / 'stat'
+    stat.write_text("123 (comm ) with (spaces) S 1 123 123 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42\n",
+                    encoding='utf-8')
+    parsed = module.read_proc_stat(stat)
+    assert parsed == {'state': 'S', 'pgrp': 123, 'session': 123, 'starttime': 42}
+
+
+def test_posix_tree_proof_returns_proof_when_group_is_gone(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999, killpg=lambda pgid, sig: None))
+    assert proof['verified'] == 'zero-live-processes'
+    assert proof['pgid'] == 10 and proof['sid'] == 10 and proof['pid'] == 10
+    assert proof['starttime'] == 1234
+
+
+def test_posix_tree_proof_kills_live_identity_survivors_and_returns_proof(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 10, state='S', pgrp=10, session=10, starttime=1234)
+    write_proc_stat(proc_root, 20, state='S', pgrp=10, session=10, starttime=5678)
+    killed = []
+
+    def fake_killpg(pgid, sig):
+        killed.append((pgid, sig))
+        write_proc_stat(proc_root, 10, state='Z', pgrp=10, session=10, starttime=1234)
+        write_proc_stat(proc_root, 20, state='Z', pgrp=10, session=10, starttime=5678)
+
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999, allow_kill=True, killpg=fake_killpg))
+    assert killed == [(10, getattr(signal, 'SIGKILL', 9))]
+    assert proof['verified'] == 'zero-live-processes'
+
+
+def test_posix_tree_proof_fails_closed_when_survivor_persists(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 10, state='S', pgrp=10, session=10, starttime=1234)
+    write_proc_stat(proc_root, 20, state='S', pgrp=10, session=10, starttime=5678)
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999, poll_seconds=0.0, allow_kill=True,
+        killpg=lambda pgid, sig: None))
+    assert proof is None
+
+
+def test_posix_tree_proof_journal_identity_never_kills_survivors(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 20, state='S', pgrp=10, session=10, starttime=5678)
+    called = []
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999, allow_kill=False,
+        killpg=lambda pgid, sig: called.append((pgid, sig))))
+    assert proof is None
+    assert called == []
+
+
+def test_posix_tree_proof_treats_zombies_as_stopped(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 10, state='Z', pgrp=10, session=10, starttime=1234)
+    called = []
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999,
+        killpg=lambda pgid, sig: called.append((pgid, sig))))
+    assert proof['verified'] == 'zero-live-processes'
+    assert called == []
+
+
+def test_posix_tree_proof_refuses_own_process_group(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 10, state='S', pgrp=10, session=10, starttime=1234)
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=10,
+        killpg=lambda pgid, sig: (_ for _ in ()).throw(AssertionError('must not kill'))))
+    assert proof is None
+
+
+def test_posix_tree_proof_ignores_reused_leader_pid(tmp_path):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    write_proc_stat(proc_root, 10, state='S', pgrp=10, session=10, starttime=9999)
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999,
+        killpg=lambda pgid, sig: (_ for _ in ()).throw(AssertionError('must not kill'))))
+    assert proof is None
+
+
+def test_posix_tree_proof_returns_none_without_proc(tmp_path):
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=tmp_path / 'missing-proc', own_pgrp=999,
+        killpg=lambda pgid, sig: None))
+    assert proof is None
+
+
+def test_posix_tree_proof_fails_closed_on_unreadable_proc(tmp_path, monkeypatch):
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+
+    def denied(path):
+        raise PermissionError('denied')
+
+    monkeypatch.setattr(module, 'read_proc_stat', denied)
+    proof = asyncio.run(module.posix_tree_proof(
+        posix_ident(), proc_root=proc_root, own_pgrp=999, allow_kill=True,
+        killpg=lambda pgid, sig: (_ for _ in ()).throw(AssertionError('must not kill'))))
+    assert proof is None
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='posix-only')
+def test_confirm_pi_process_tree_stopped_posix_uses_journal_identity(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    worker.proc_root = proc_root
+    run_id, request_id = uuid4().hex, uuid4().hex
+    worker.write_pi_journal(run_id, {
+        'version': 1, 'run_id': run_id, 'request_id': request_id, 'task_id': 1,
+        'status': 'pi_timeout', 'process': {'pid': 10, 'pgid': 10, 'sid': 10, 'starttime': 1234},
+    })
+    proof = asyncio.run(worker.confirm_pi_process_tree_stopped(
+        Path('unused'), run_id=run_id, request_id=request_id))
+    assert proof['pid'] == 10 and proof['pgid'] == 10 and proof['sid'] == 10
+    assert proof['run_id'] == run_id and proof['request_id'] == request_id
+    assert proof['verified'] == 'zero-live-processes'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='posix-only')
+def test_confirm_pi_process_tree_stopped_posix_falls_back_to_checkpoint_process_tree(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    worker.proc_root = proc_root
+    run_id, request_id = uuid4().hex, uuid4().hex
+    worker.write_pi_journal(run_id, {
+        'version': 1, 'run_id': run_id, 'request_id': request_id, 'task_id': 1,
+        'status': 'pi_timeout',
+        'checkpoint': {'process_tree': {'pid': 10, 'pgid': 10, 'sid': 10, 'starttime': 1234,
+                                         'run_id': run_id, 'request_id': request_id,
+                                         'verified': 'zero-live-processes'}},
+    })
+    proof = asyncio.run(worker.confirm_pi_process_tree_stopped(
+        Path('unused'), run_id=run_id, request_id=request_id))
+    assert proof['pid'] == 10 and proof['pgid'] == 10 and proof['sid'] == 10
+    assert proof['starttime'] == 1234
+    assert proof['verified'] == 'zero-live-processes'
 
 
 def test_pi_worktree_snapshot_groups_staged_tracked_untracked(tmp_path):
@@ -1185,7 +1358,7 @@ def test_pi_assign_stops_before_commit_on_untracked_tracker_export(tmp_path, mon
         worker.checked = checked
         run_id = uuid4().hex
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             return PiResult("started", "implemented", "stop", None, ())
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1207,7 +1380,8 @@ def test_pi_assign_stops_before_commit_on_untracked_tracker_export(tmp_path, mon
     asyncio.run(scenario())
 
 
-def _write_pi_checkpoint(worker, run_id, status='pi_finished', *, checkpoint=None, guard=True):
+def _write_pi_checkpoint(worker, run_id, status='pi_finished', *, checkpoint=None, guard=True,
+                         pi_session=None, process=None):
     from uuid import uuid4
 
     directory = worker.worktrees / '.pi-runs'
@@ -1228,6 +1402,10 @@ def _write_pi_checkpoint(worker, run_id, status='pi_finished', *, checkpoint=Non
         'task_id': 1, 'branch_name': 'Agent-Orchestrator/task-1',
         'status': status, 'checkpoint': checkpoint,
     }
+    if pi_session is not None:
+        data['pi_session'] = pi_session
+    if process is not None:
+        data['process'] = process
     if guard:
         data['guard'] = {'repo': 'owner/unity', 'base': base, 'branch_exists': True}
     journal = directory / f'{run_id}.json'
@@ -1347,7 +1525,7 @@ def test_pi_assign_question_emits_terminal_question_and_checkpoints_without_unit
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             assert "YouGile" in prompt and "blocker" in prompt
             return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
 
@@ -1393,7 +1571,7 @@ def test_pi_assign_timeout_checkpointed_fails_closed_without_process_gate(tmp_pa
         worker.checked = AsyncMock(return_value="")
         worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=False)
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             raise PiError("Pi RPC deadline exceeded", reason="timeout")
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1432,9 +1610,15 @@ def test_pi_assign_timeout_checkpointed_builds_durable_checkpoint_when_confirmed
         worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
         worker.send = AsyncMock()
         worker.checked = AsyncMock(return_value="")
-        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "pgid": 2222, "sid": 2222, "pid": 1111,
+            "run_id": None, "request_id": None, "verified": "zero-live-processes"})
+        session_id = "11111111-1111-4111-8111-111111111111"
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
+            on_session = kwargs.get("on_session")
+            if on_session is not None:
+                on_session(session_id)
             raise PiError("Pi RPC deadline exceeded", reason="timeout")
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1450,8 +1634,188 @@ def test_pi_assign_timeout_checkpointed_builds_durable_checkpoint_when_confirmed
         journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
         saved = json.loads(journal.read_text(encoding="utf-8"))
         assert saved["status"] == "pi_timeout"
+        assert saved["pi_session"] == session_id
         assert saved["checkpoint"]["phase"] == "pi_timeout"
         assert saved["checkpoint"]["head"] == base
+        assert saved["checkpoint"]["process_tree"]["pgid"] == 2222
+
+    asyncio.run(scenario())
+
+
+def test_pi_assign_timeout_checkpoint_requires_persisted_session(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.send = AsyncMock()
+        worker.checked = AsyncMock(return_value="")
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["timeout_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "failed"
+        assert result["reason"] == "timeout"
+        worker.confirm_pi_process_tree_stopped.assert_not_awaited()
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "failed"
+        assert "pi_session" not in saved
+        assert saved["checkpoint"]["phase"] == "clean_base"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+def test_pi_assign_persists_session_and_journals_process_identity(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        journal_calls = []
+        worker.write_pi_journal = lambda run_id, data: journal_calls.append(data)
+
+        async def checked(argv, cwd):
+            if argv[1] == "rev-parse":
+                return "b" * 40
+            return ""
+
+        worker.checked = checked
+        proc_root = tmp_path / "proc"
+        proc_root.mkdir()
+        worker.proc_root = proc_root
+        pid, pgid = 12345, 12345
+        write_proc_stat(proc_root, pid, state="S", pgrp=pgid, session=pgid, starttime=42)
+        session_id = "11111111-1111-4111-8111-111111111111"
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
+            kwargs["on_session"](session_id)
+            kwargs["on_process_start"](pid, pgid)
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="",
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        running = [call for call in journal_calls if call.get("status") == "pi_running"][-1]
+        assert running["pi_session"] == session_id
+        assert running["process"] == {"pid": pid, "pgid": pgid, "sid": pgid, "starttime": 42}
+        result = worker.send.call_args.args[0]
+        assert result["status"] == "completed"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+def test_pi_timeout_resume_uses_real_posix_proof_and_continues_session(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError, PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        request_id = uuid4().hex
+        base, sha = "a" * 40, "b" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        worker.prepare_pi_worktree = AsyncMock(return_value=(path, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+
+        async def checked(argv, cwd):
+            if argv[1] == "rev-parse":
+                return sha
+            return ""
+
+        worker.checked = checked
+        proc_root = tmp_path / "proc"
+        proc_root.mkdir()
+        worker.proc_root = proc_root
+        pid, pgid, starttime = 12345, 12345, 42
+        write_proc_stat(proc_root, pid, state="Z", pgrp=pgid, session=pgid, starttime=starttime)
+        session_id = "11111111-1111-4111-8111-111111111111"
+        resume_seen = []
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
+            if kwargs.get("session_id") is None:
+                kwargs["on_session"](session_id)
+                kwargs["on_process_start"](pid, pgid)
+                raise PiError("Pi RPC deadline exceeded", reason="timeout")
+            resume_seen.append(kwargs["session_id"])
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=request_id, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["timeout_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        first = next(message for message in messages if message["type"] == "PI_UNITY_RESULT")
+        assert first["status"] == "timeout_checkpointed"
+
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_timeout"
+        assert saved["pi_session"] == session_id
+        assert saved["process"]["starttime"] == starttime
+        assert saved["checkpoint"]["process_tree"]["starttime"] == starttime
+
+        worker.send.reset_mock()
+        resume_message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                              request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                              approved_plan="plan", review_notes="", accept=["progress"],
+                              prior_run=run_id, prior_request_id=request_id,
+                              guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi_resume(resume_message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "completed"
+        assert resume_seen == [session_id]
 
     asyncio.run(scenario())
 
@@ -1474,7 +1838,7 @@ def test_pi_assign_progress_only_with_accept_and_question_without_capability_fai
         worker.send = AsyncMock()
         worker.checked = AsyncMock(return_value="")
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1555,7 +1919,7 @@ def test_pi_assign_resume_validates_question_checkpoint_and_continues(tmp_path, 
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             assert "Continue this Unity task" in prompt
             assert "Q: Which asset?" in prompt and "A: Use the cabin." in prompt
             return PiResult("started", "implemented", "stop", None, ())
@@ -1641,7 +2005,8 @@ def test_consume_pi_timeout_is_single_use(tmp_path):
         "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
         "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
     }
-    _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint)
+    _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint,
+                         pi_session="11111111-1111-4111-8111-111111111111")
     resume_request_id = uuid4().hex
     data = worker.consume_pi_timeout(run_id, task_id=1, prior_request_id=request_id,
                                      resume_request_id=resume_request_id)
@@ -1650,6 +2015,206 @@ def test_consume_pi_timeout_is_single_use(tmp_path):
     with pytest.raises(module.PiTimeoutUnavailable):
         worker.consume_pi_timeout(run_id, task_id=1, prior_request_id=request_id,
                                   resume_request_id=uuid4().hex)
+
+
+def test_consume_pi_timeout_requires_persisted_session(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    request_id = uuid4().hex
+    base = "a" * 40
+    checkpoint = {
+        "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": request_id,
+        "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+        "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+        "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
+        "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+    }
+    _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint)
+    journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+    before = journal.read_text(encoding="utf-8")
+    with pytest.raises(module.PiTimeoutUnavailable):
+        worker.consume_pi_timeout(run_id, task_id=1, prior_request_id=request_id,
+                                  resume_request_id=uuid4().hex)
+    assert journal.read_text(encoding="utf-8") == before
+
+
+def test_pi_timeout_resume_continues_the_same_session(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base, sha = "a" * 40, "b" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        session_id = "11111111-1111-4111-8111-111111111111"
+        checkpoint = {
+            "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint,
+                             pi_session=session_id)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+
+        async def checked(argv, cwd):
+            if argv[1] == "rev-parse":
+                return sha
+            return ""
+
+        worker.checked = checked
+        seen = {}
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
+            seen["session_id"] = kwargs.get("session_id")
+            seen["new_session"] = kwargs.get("new_session")
+            assert "continuation of the same session" in prompt
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["progress"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi_resume(message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "completed"
+        assert seen["session_id"] == session_id and seen["new_session"] is True
+        worker.prepare_pi_worktree.assert_not_awaited()
+        journal = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert journal["pi_session"] == session_id
+        assert journal["resume_request_id"] == message["request_id"]
+
+    asyncio.run(scenario())
+
+
+def test_pi_timeout_resume_refuses_checkpoint_without_session(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        checkpoint = {
+            "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint)
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        before = journal.read_text(encoding="utf-8")
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.execute = AsyncMock()
+        run_pi_mock = AsyncMock()
+        monkeypatch.setattr(module, "run_pi", run_pi_mock)
+
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["progress"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        worker.send = AsyncMock()
+        await worker.assign_pi_resume(message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "failed"
+        assert result["error"] == "Pi Unity resume preflight failed"
+        run_pi_mock.assert_not_awaited()
+        worker.prepare_pi_worktree.assert_not_awaited()
+        assert journal.read_text(encoding="utf-8") == before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+@pytest.mark.skipif(os.name != "posix", reason="posix-only")
+def test_pi_timeout_resume_fails_closed_when_journal_group_has_survivors(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".git").write_text("gitdir: test", encoding="utf-8")
+        session_id = "11111111-1111-4111-8111-111111111111"
+        checkpoint = {
+            "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint,
+                             pi_session=session_id,
+                             process={"pid": 10, "pgid": 10, "sid": 10, "starttime": 1234})
+        proc_root = tmp_path / "proc"
+        proc_root.mkdir()
+        worker.proc_root = proc_root
+        write_proc_stat(proc_root, 10, state="S", pgrp=10, session=10, starttime=1234)
+        write_proc_stat(proc_root, 20, state="S", pgrp=10, session=10, starttime=5678)
+        monkeypatch.setattr(
+            module.os, "killpg",
+            lambda pgid, sig: (_ for _ in ()).throw(AssertionError("journal identity must not kill")))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        worker.prepare_pi_worktree = AsyncMock()
+        run_pi_mock = AsyncMock()
+        monkeypatch.setattr(module, "run_pi", run_pi_mock)
+
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["progress"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi_resume(message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "uncertain"
+        assert result["error"] == "Pi resume checkpoint is not available for this resume"
+        run_pi_mock.assert_not_awaited()
+        worker.prepare_pi_worktree.assert_not_awaited()
+
+    asyncio.run(scenario())
 
 
 def test_pi_resume_consumes_prior_before_pi_and_rejects_duplicate(tmp_path, monkeypatch):
@@ -1691,7 +2256,7 @@ def test_pi_resume_consumes_prior_before_pi_and_rejects_duplicate(tmp_path, monk
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None, **kwargs):
             launches.append(path)
             return PiResult("started", "implemented", "stop", None, ())
 

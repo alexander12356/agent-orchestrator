@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -51,6 +52,10 @@ if mode == "exit":
     print("fake startup failure", file=sys.stderr)
     sys.exit(7)
 if mode == "timeout":
+    time.sleep(60)
+if mode == "group":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path("group-child-pid").write_text(str(child.pid), encoding="utf-8")
     time.sleep(60)
 if mode == "invalid":
     print("not JSON", flush=True)
