@@ -17,3 +17,4 @@ storage/checkouts/
 storage/git-credential-helper
 
 *.log
+frontend/*.tsbuildinfo
