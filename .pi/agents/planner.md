@@ -1,7 +1,7 @@
 ---
 name: planner
 description: Пишет SDD-спецификации и планы реализации по переданному контексту
-model: openai-codex/gpt-6.2-sol
+model: zai/glm-5.4
 thinking: medium
 tools: read
 skills: false

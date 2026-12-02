@@ -1,7 +1,7 @@
 ---
 name: auditor
 description: Проверяет спеки, код, архитектуру и планы на противоречия, риски и регрессии
-model: openai-codex/gpt-6.2-sol
+model: zai/glm-5.4
 thinking: medium
 tools: read, grep, find
 skills: false

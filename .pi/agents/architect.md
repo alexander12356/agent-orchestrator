@@ -1,7 +1,7 @@
 ---
 name: architect
 description: Разбирает сложные архитектурные решения и риски совместимости
-model: openai-codex/gpt-6.2-astra
+model: zai/glm-5.4
 thinking: medium
 tools: none
 skills: false
