@@ -1,6 +1,6 @@
 ---
 name: auditor
-description: Проверяет спеки, код, архитектуру и планы на противоречия, риски и регрессии
+description: "Проводит аудит системы, спецификаций, планов и SDD: противоречия, риски и регрессии"
 model: openai-codex/gpt-6.2-sol
 thinking: medium
 tools: read, grep, find
