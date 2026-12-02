@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Независимо рецензирует план и критерии приёмки, не перепланирует и не реализует
-model: zai/glm-5.4
+model: openai-codex/gpt-6.2-sol
 thinking: high
 tools: read, grep, find
 skills: false

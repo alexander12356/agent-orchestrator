@@ -1,8 +1,8 @@
 ---
 name: worker
 description: Реализует задачу по спецификации и плану и проверяет результат
-model: deepseek/deepseek-v4-pro
-thinking: low
+model: xai/grok-4.7
+thinking: high
 tools: read, write, edit, bash, grep, find
 skills: false
 extensions: false
