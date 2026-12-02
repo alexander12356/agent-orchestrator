@@ -73,3 +73,29 @@ immutable approved-bundle ревизию и ставит ту же задачу 
 HEAD/worktree fingerprint/lease) и не создаёт worktree заново. Mismatch, второй
 блокирующий вопрос или неизвестный исход останавливают задачу на операторе без
 повторного dispatch с нуля.
+
+## Additive v2 capability `timeout_checkpointed`
+
+Worker дополнительно объявляет capability `timeout_checkpointed` и, только если
+`PI_UNITY_ASSIGN.accept` её содержит, может вернуть отдельный терминальный
+`PI_UNITY_RESULT` со `status="timeout_checkpointed"` (не обычный
+`reason="timeout"`). Перед этим он обязан доказательно подтвердить, что прежнее
+дерево процессов Pi, включая потомков, остановлено, и записать локальный
+checkpoint `pi_timeout` (те же identity/ref/base/HEAD/fingerprint/lease, что и у
+`pi_question`). Если подтверждение невозможно — Worker fail closed и шлёт
+обычный `failed`/`timeout`, не фабрикуя checkpoint.
+
+Windows-реализация
+`UnityWorker.confirm_pi_process_tree_stopped(path, run_id=..., request_id=...)`
+опирается на per-run Job Object, который создаётся до запуска Pi и присваивается
+недоверенному процессу ещё до исполнения его кода (breakaway запрещён). Гейт
+возвращает proof-словарь только после того, как ОС подтверждает
+`ActiveProcesses == 0` для этого exact-попытки; proof (`job_name`, `run_id`,
+`request_id`) сохраняется в `pi_timeout` checkpoint как `process_tree` и
+проверяется при Continue, без stale-bool и без сканирования имён/предков.
+Generic WSL-путь остаётся fail-closed: там гейт возвращает `None`, и
+`timeout_checkpointed` не эмитится. Сервер при получении этого статуса durable-сохраняет резервацию,
+привязывает её к prior `request_id` и отдаёт кнопку Continue ровно один раз:
+следующий `PI_UNITY_ASSIGN` использует тот же `run_id`, новый `request_id` и
+`prior_run`/`prior_request_id`; Worker атомарно consume'ит `pi_timeout` и не
+replay'ит его автоматически.

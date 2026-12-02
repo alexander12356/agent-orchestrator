@@ -10,6 +10,7 @@ RESULT = "PI_UNITY_RESULT"
 ROSTER = "PI_UNITY_ROSTER"
 QUESTION = "PI_UNITY_QUESTION"
 PROGRESS = "PI_UNITY_PROGRESS"
+TIMEOUT_CHECKPOINTED = "timeout_checkpointed"
 ACK = "PI_UNITY_ACK"
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|feat/task-\d+)")
@@ -17,7 +18,7 @@ TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|f
 # Additive v2 worker capabilities. The Worker advertises the ones it implements
 # via ``X-Pi-Worker-Capabilities``; the server only sends/accepts the matching
 # message types and never enables them for legacy v1 Workers.
-CAPABILITIES = frozenset({"question", "progress"})
+CAPABILITIES = frozenset({"question", "progress", TIMEOUT_CHECKPOINTED})
 PROGRESS_PHASES = frozenset({"prepare", "pi", "unity", "commit", "push", "question"})
 MAX_QUESTIONS = 20
 MAX_QUESTION_LEN = 2000
@@ -55,7 +56,7 @@ def parse_capabilities(value):
     if not isinstance(value, str) or not value.strip():
         return None
     parts = [part.strip() for part in value.split(",")]
-    if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", part) for part in parts):
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part) for part in parts):
         return None
     return frozenset(parts) & CAPABILITIES
 

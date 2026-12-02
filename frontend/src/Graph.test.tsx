@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, expect, it, vi } from 'vitest';
 import { StageBadge } from './components';
 import Graph from './Graph';
-import { StageRun, Task } from './types';
+import { PiControls, StageRun, Task } from './types';
 
 vi.mock('./Inspector', () => ({ default: () => null }));
 
@@ -438,6 +438,101 @@ it('shows Pi v2 stage controls with honest disabled reasons', () => {
   expect(screen.getByRole('button', { name: 'Продолжить' })).toHaveAttribute('title', 'Continue is not available for this phase');
 });
 
+it('offers resume from saved files for a verified Unity timeout checkpoint', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 21, title: 'Pi v2 timeout resume', status: 'needs_human', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-21', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-01T00:00:00Z',
+    hold_reason: 'Unity Pi timed out with a confirmed checkpoint (timeout); Continue resumes it once',
+    pi: {
+      phase: 'operator', route_version: 2, run_id: 'run-timeout', checkpoint: 'cp-timeout',
+      server_agents: [], worker_agents: [], stopping: false,
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
+        // Verified timeout checkpoint kind emitted by _continue_capability; PiControlState in
+        // types.ts does not list it yet, so the literal is cast for the fixture.
+        continue: { enabled: true, kind: 'worker_timeout_resume' as unknown as PiControls['continue']['kind'], reason: null },
+        restart: { enabled: false, kind: null, reason: 'Use Continue to resume the confirmed timeout checkpoint' },
+      },
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'continue', status: 'resumed' }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify}/>);
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  const resume = screen.getByRole('button', { name: 'Продолжить с сохранённых файлов' });
+  expect(resume).toBeEnabled();
+  expect(screen.queryByRole('button', { name: 'Продолжить' })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Перезапустить' }))
+    .toHaveAttribute('title', 'Use Continue to resume the confirmed timeout checkpoint');
+  const reason = screen.getByRole('region', { name: 'Причина остановки' });
+  expect(within(reason).getByText('Тайм-аут выполнения')).toBeInTheDocument();
+
+  fireEvent.click(resume);
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Этап продолжен'));
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/21/pi/control', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ action: 'continue', checkpoint: 'cp-timeout' }),
+  }));
+  expect(reload).toHaveBeenCalled();
+});
+
+it('keeps the generic continue control and the backend explanation for a plain Unity timeout', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 22, title: 'Pi v2 plain timeout', status: 'needs_human', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-22', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-01T00:00:00Z',
+    hold_reason: 'Unity failed (timeout); reconcile before retrying',
+    pi: {
+      phase: 'operator', route_version: 2, run_id: 'run-plain', checkpoint: 'cp-plain',
+      server_agents: [], worker_agents: [], stopping: false,
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
+        continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
+        restart: { enabled: true, kind: 'replan', reason: null },
+      },
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  const props = { tasks: [task], agents: [], reload, selectTask: vi.fn(), notify };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Реализация' }));
+  expect(screen.queryByRole('button', { name: 'Продолжить с сохранённых файлов' })).not.toBeInTheDocument();
+  const plain = screen.getByRole('button', { name: 'Продолжить' });
+  expect(plain).toBeDisabled();
+  expect(plain).toHaveAttribute('title', 'Continue is not available for this phase');
+  fireEvent.click(plain);
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+  expect(within(screen.getByRole('region', { name: 'Причина остановки' })).getByText('Тайм-аут выполнения')).toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, controls: {
+    ...task.pi!.controls!,
+    continue: { enabled: true, kind: 'resume', reason: null },
+  } } }}/>);
+  const generic = screen.getByRole('button', { name: 'Продолжить' });
+  expect(generic).toBeEnabled();
+  expect(screen.queryByRole('button', { name: 'Продолжить с сохранённых файлов' })).not.toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, controls: {
+    ...task.pi!.controls!,
+    continue: { enabled: false, kind: 'worker_timeout_resume' as unknown as PiControls['continue']['kind'],
+      reason: 'Reconcile the Unity outcome via the operator resume flow' },
+  } } }}/>);
+  const unverified = screen.getByRole('button', { name: 'Продолжить' });
+  expect(unverified).toBeDisabled();
+  expect(unverified).toHaveAttribute('title', 'Reconcile the Unity outcome via the operator resume flow');
+  expect(screen.queryByRole('button', { name: 'Продолжить с сохранённых файлов' })).not.toBeInTheDocument();
+});
+
 it('stops a Pi v2 stage and reloads after the control call', async () => {
   const task: Task = {
     id: 12, title: 'Pi v2 control', status: 'pi_running', current_stage: 1, execution_mode: 'pi',
@@ -467,4 +562,58 @@ it('stops a Pi v2 stage and reloads after the control call', async () => {
     body: JSON.stringify({ action: 'stop', checkpoint: 'cp-1' }),
   }));
   expect(reload).toHaveBeenCalled();
+});
+
+it('shows the Pi v2 stop reason with a readable Russian label for a known worker failure', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 90, title: 'Pi v2 stop reason', status: 'needs_human', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-90', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    hold_reason: 'Unity failed (timeout); reconcile before retrying',
+    pi: { phase: 'operator', route_version: 2, server_agents: [], worker_agents: [] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  const reason = screen.getByRole('region', { name: 'Причина остановки' });
+  expect(within(reason).getByText('Причина остановки')).toBeInTheDocument();
+  expect(within(reason).getByText('Тайм-аут выполнения')).toBeInTheDocument();
+  expect(within(reason).getByText('Unity failed (timeout); reconcile before retrying')).toBeInTheDocument();
+});
+
+it('hides a stale Pi v2 stop reason while the stage is running again', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 91, title: 'Pi v2 stale reason', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-91', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    hold_reason: 'Unity failed (timeout); reconcile before retrying',
+    pi: { phase: 'plan', route_version: 2, server_agents: [], worker_agents: [] },
+  };
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={vi.fn()}/>);
+
+  expect(screen.queryByRole('region', { name: 'Причина остановки' })).not.toBeInTheDocument();
+  expect(screen.queryByText('Тайм-аут выполнения')).not.toBeInTheDocument();
+});
+
+it('falls back to neutral Pi v2 stop reason labels for unknown or missing reasons', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 92, title: 'Pi v2 stop fallback', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-92', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-11-30T00:00:00Z',
+    hold_reason: 'Unity failed (unknown); reconcile before retrying',
+    pi: { phase: 'stopped', route_version: 2, server_agents: [], worker_agents: [] },
+  };
+  const props = { tasks: [task], agents: [], reload: vi.fn(), selectTask: vi.fn(), notify: vi.fn() };
+  const { rerender } = render(<Graph {...props} task={task}/>);
+
+  const stopped = screen.getByRole('region', { name: 'Причина остановки' });
+  expect(within(stopped).getByText('Точная причина неизвестна')).toBeInTheDocument();
+  expect(within(stopped).getByText('Unity failed (unknown); reconcile before retrying')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Продолжить' })).not.toBeInTheDocument();
+
+  rerender(<Graph {...props} task={{ ...task, hold_reason: null }}/>);
+  const missing = screen.getByRole('region', { name: 'Причина остановки' });
+  expect(within(missing).getByText('Причина не указана')).toBeInTheDocument();
 });

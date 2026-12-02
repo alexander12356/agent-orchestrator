@@ -16,7 +16,7 @@ from uuid import uuid4
 from .config import settings
 from .database import connect, dumps, now, transaction
 from .dispatcher import dispatcher
-from .pi_worker_protocol import QUESTION, SHA, github_repository
+from .pi_worker_protocol import QUESTION, SHA, TIMEOUT_CHECKPOINTED, github_repository, valid_id
 from .pi_worker_transport import WORKER_FAILURE_REASONS, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 from .repo import _git
 from .tracker import BOT_PREFIXES, fetch_chat_message, find_reply, publish_questions
@@ -339,6 +339,8 @@ class PiWorkflow:
             return dict(enabled=True, kind="resume", reason=None)
         if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
             return dict(enabled=True, kind="resume", reason=None)
+        if phase == "operator" and prior == "submitted_timeout" and state.get("worker_timeout_checkpointed"):
+            return dict(enabled=True, kind="worker_timeout_resume", reason=None)
         if phase == "operator" and prior == "submitted":
             return dict(enabled=False, kind=None, reason="Reconcile the Unity outcome via the operator resume flow")
         if phase == "operator" and prior == "submitted_question":
@@ -359,6 +361,9 @@ class PiWorkflow:
         if phase == "operator" and prior == "submitted":
             return dict(enabled=False, kind=None,
                         reason="Use /pi/resume with retry_worker after reconciling the Unity outcome")
+        if phase == "operator" and prior == "submitted_timeout":
+            return dict(enabled=False, kind=None,
+                        reason="Use Continue to resume the confirmed timeout checkpoint")
         if phase == "operator" and prior == "submitted_question":
             return dict(enabled=False, kind=None,
                         reason="Answer the question first; restart from scratch is unavailable for a Unity question")
@@ -539,6 +544,9 @@ class PiWorkflow:
             if (phase == "operator" and prior in SESSION_PHASES
                     and isinstance(state.get("pi_session"), dict)):
                 await self.resume(task_id)
+                return dict(action=action, status="resumed")
+            if phase == "operator" and prior == "submitted_timeout" and state.get("worker_timeout_checkpointed"):
+                await self.continue_timeout(task_id)
                 return dict(action=action, status="resumed")
             if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
                 with transaction() as conn:
@@ -1204,11 +1212,22 @@ class PiWorkflow:
         # A post-question resume is a reconciled pre-push retry: the persisted
         # journal and approved bundle stay bound to the task, but the old wire
         # correlation is dropped and the next assignment gets a fresh run_id.
-        state.pop("worker_resume", None)
-        state.pop("request_id", None)
-        state.pop("durable_reserve", None)
-        run_id = uuid4().hex
-        state["run_id"] = run_id
+        timeout_resume = bool(state.get("worker_timeout_resume"))
+        if timeout_resume:
+            # A confirmed timeout continues the *same* run from its durable
+            # checkpoint. The prior request identity is kept for the Worker's
+            # single-use consume; transport issues a brand-new request_id.
+            run_id = state["run_id"]
+            prior_request_id = state.get("request_id")
+            if not valid_id(run_id) or not valid_id(prior_request_id):
+                raise ValueError("Invalid Pi timeout resume identity")
+            state.pop("worker_timeout_resume", None)
+        else:
+            state.pop("worker_resume", None)
+            state.pop("request_id", None)
+            state.pop("durable_reserve", None)
+            run_id = uuid4().hex
+            state["run_id"] = run_id
         transport_timeout = pi_worker_transport_timeout()
         self.save(task_id, "submitted", state)  # commit before the socket can send anything
 
@@ -1227,11 +1246,13 @@ class PiWorkflow:
                 self.record_worker_subagents(state, ids["run_id"])
                 self.record_worker_root(state, ids["run_id"])
                 state.pop("durable_reserve", None)
+                state.pop("worker_timeout_checkpointed", None)
                 state["publish_started"] = False
                 self.save(task_id, "publishing_question", state, reason="Unity Pi asked a blocking question")
                 return
             if message.get("status") == "completed":
                 state.pop("durable_reserve", None)
+                state.pop("worker_timeout_checkpointed", None)
                 state.update(sha=message["sha"], worker_result=message, approved_sha=message["sha"])
                 self.record_worker_subagents(state, ids["run_id"])
                 self.record_worker_root(state, ids["run_id"])
@@ -1244,9 +1265,30 @@ class PiWorkflow:
                 self.hold_operator(task_id, state,
                                    "Unity assignment outcome uncertain; verify Worker journal and remote")
                 return
+            if message.get("status") == TIMEOUT_CHECKPOINTED:
+                reason = worker_failure_reason(message.get("reason"))
+                state["worker_failure_reason"] = reason
+                if timeout_resume:
+                    # One explicit continuation only: a timeout inside the resumed
+                    # attempt is an ordinary failure, never another resumable slot.
+                    state.pop("durable_reserve", None)
+                    state.pop("worker_timeout_checkpointed", None)
+                    self.hold_operator(task_id, state,
+                                       "Unity Pi timed out again during the resumed attempt; operator reconciliation required",
+                                       notify=False)
+                else:
+                    state["worker_timeout_checkpointed"] = True
+                    state["held_from"] = "submitted_timeout"
+                    # Keep the durable reservation bound to the prior request so
+                    # the checkpoint can be consumed exactly once.
+                    self.hold_operator(task_id, state,
+                                       "Unity Pi timed out with a confirmed checkpoint; Continue resumes it once",
+                                       notify=False)
+                return
             reason = worker_failure_reason(message.get("reason"))
             state["worker_failure_reason"] = reason
             state.pop("durable_reserve", None)
+            state.pop("worker_timeout_checkpointed", None)
             self.hold_operator(task_id, state, f"Unity failed ({reason}); reconcile before retrying", notify=False)
 
         async def reserve(message):
@@ -1259,8 +1301,11 @@ class PiWorkflow:
                 run_id=run_id, task_id=task_id, branch_name=task["branch_name"],
                 approved_plan=self.worker_plan(state), review_notes="", guard=state["guard"],
                 timeout=transport_timeout,
-                durable=durable, reserve=reserve)
+                durable=durable, reserve=reserve,
+                **({"prior_run": run_id, "prior_request_id": prior_request_id} if timeout_resume else {}))
         except PiWorkerUnavailable:
+            if timeout_resume:
+                state["worker_timeout_resume"] = True
             self.save(task_id, "dispatch", state)
             return
         except Exception:
@@ -1508,6 +1553,47 @@ class PiWorkflow:
             if answer and self.accept_answer(task_id, answer, issue=state["issue"], reply_to=state["question_id"]):
                 accepted.append(task_id)
         return accepted
+
+    async def continue_timeout(self, task_id):
+        """Resume a confirmed Unity Pi timeout checkpoint exactly once.
+
+        The Worker already durably stored a ``timeout_checkpointed`` result and
+        a local ``pi_timeout`` journal. Continue keeps the same ``run_id`` and
+        prior ``request_id`` so the next assignment is a validated resume with a
+        brand-new request identity; the Worker atomically consumes its
+        checkpoint and never auto-replays it.
+        """
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT phase, state, branch_name FROM pi_tasks JOIN tasks ON task_id=id WHERE id=?",
+                (task_id,),
+            ).fetchone()
+        if not row or row["phase"] != "operator":
+            raise ValueError("Task is not waiting for an operator")
+        original = row["state"]
+        state = json.loads(original)
+        if state.pop("held_from", None) != "submitted_timeout" or not state.get("worker_timeout_checkpointed"):
+            raise ValueError("No confirmed Unity Pi timeout checkpoint to continue")
+        run_id = state["run_id"]
+        if pi_worker_transport.active(run_id):
+            raise ValueError("Worker operation has not settled")
+        branch = row["branch_name"]
+        guard = state["guard"]
+        if guard["branch_exists"]:
+            await asyncio.to_thread(require_head, state["url"], branch, guard["base"])
+        else:
+            if await asyncio.to_thread(remote_head, state["url"], branch) is not None:
+                raise ValueError("Cannot continue: task branch exists on the remote")
+            await asyncio.to_thread(require_head, state["url"], "main", guard["base"])
+        pi_worker_transport.release(run_id)
+        state.pop("publish_started", None)
+        state["worker_timeout_resume"] = True
+        with transaction() as conn:
+            current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not current or current["phase"] != "operator" or current["state"] != original:
+                raise ValueError("Checkpoint changed")
+            self._save(conn, task_id, "dispatch", state)
+        self.schedule()
 
     async def resume(self, task_id, *, run_id=None, confirmed_sha=None, question_id=None, retry_worker=False, replan=False):
         if not settings.pi_enabled or task_id in self.jobs:

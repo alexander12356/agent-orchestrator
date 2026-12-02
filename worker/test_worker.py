@@ -757,7 +757,7 @@ def test_pi_assign_checks_unity_and_publishes_sha_without_pr(tmp_path, monkeypat
         worker.send = AsyncMock()
         commands = []
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             assert path == checkout and config is worker.pi_config
             assert "approved plan body" in prompt and "review body" in prompt
             agent = ActiveAgent("one", "worker", "parent")
@@ -865,7 +865,7 @@ def test_pi_assign_reports_sanitized_reason_and_prompt_rules(tmp_path, monkeypat
         worker.send = AsyncMock()
         seen_prompt = {}
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             seen_prompt["prompt"] = prompt
             if mode == "timeout":
                 raise PiError("Pi RPC deadline exceeded", reason="timeout")
@@ -1185,7 +1185,7 @@ def test_pi_assign_stops_before_commit_on_untracked_tracker_export(tmp_path, mon
         worker.checked = checked
         run_id = uuid4().hex
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             return PiResult("started", "implemented", "stop", None, ())
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1347,7 +1347,7 @@ def test_pi_assign_question_emits_terminal_question_and_checkpoints_without_unit
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             assert "YouGile" in prompt and "blocker" in prompt
             return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
 
@@ -1374,6 +1374,88 @@ def test_pi_assign_question_emits_terminal_question_and_checkpoints_without_unit
     asyncio.run(scenario())
 
 
+def test_pi_assign_timeout_checkpointed_fails_closed_without_process_gate(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.send = AsyncMock()
+        worker.checked = AsyncMock(return_value="")
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=False)
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["timeout_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert messages[-1]["type"] == "PI_UNITY_RESULT"
+        assert messages[-1]["status"] == "failed"
+        assert messages[-1]["reason"] == "timeout"
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "failed"
+        assert saved["checkpoint"]["phase"] == "clean_base"
+
+    asyncio.run(scenario())
+
+
+def test_pi_assign_timeout_checkpointed_builds_durable_checkpoint_when_confirmed(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                                    repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                                    unity="fake-unity", pi_config=module.PiConfig()))
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.checked = AsyncMock(return_value="")
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["timeout_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(request)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        result = next(message for message in messages if message["type"] == "PI_UNITY_RESULT")
+        assert result["status"] == "timeout_checkpointed"
+        assert result["reason"] == "timeout"
+        journal = worker.worktrees / ".pi-runs" / f"{request['run_id']}.json"
+        saved = json.loads(journal.read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_timeout"
+        assert saved["checkpoint"]["phase"] == "pi_timeout"
+        assert saved["checkpoint"]["head"] == base
+
+    asyncio.run(scenario())
+
+
 def test_pi_assign_progress_only_with_accept_and_question_without_capability_fails(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from uuid import uuid4
@@ -1392,7 +1474,7 @@ def test_pi_assign_progress_only_with_accept_and_question_without_capability_fai
         worker.send = AsyncMock()
         worker.checked = AsyncMock(return_value="")
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
 
         monkeypatch.setattr(module, "run_pi", fake_pi)
@@ -1473,7 +1555,7 @@ def test_pi_assign_resume_validates_question_checkpoint_and_continues(tmp_path, 
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             assert "Continue this Unity task" in prompt
             assert "Q: Which asset?" in prompt and "A: Use the cabin." in prompt
             return PiResult("started", "implemented", "stop", None, ())
@@ -1545,6 +1627,31 @@ def test_consume_pi_question_is_single_use(tmp_path):
                                    resume_request_id=uuid4().hex)
 
 
+def test_consume_pi_timeout_is_single_use(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    request_id = uuid4().hex
+    base = "a" * 40
+    checkpoint = {
+        "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": request_id,
+        "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+        "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+        "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
+        "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+    }
+    _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint)
+    resume_request_id = uuid4().hex
+    data = worker.consume_pi_timeout(run_id, task_id=1, prior_request_id=request_id,
+                                     resume_request_id=resume_request_id)
+    assert data["status"] == "resuming_timeout"
+    assert data["resume_request_id"] == resume_request_id
+    with pytest.raises(module.PiTimeoutUnavailable):
+        worker.consume_pi_timeout(run_id, task_id=1, prior_request_id=request_id,
+                                  resume_request_id=uuid4().hex)
+
+
 def test_pi_resume_consumes_prior_before_pi_and_rejects_duplicate(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from uuid import uuid4
@@ -1584,7 +1691,7 @@ def test_pi_resume_consumes_prior_before_pi_and_rejects_duplicate(tmp_path, monk
 
         worker.checked = checked
 
-        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None):
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None, on_root_snapshot=None, containment_id=None):
             launches.append(path)
             return PiResult("started", "implemented", "stop", None, ())
 

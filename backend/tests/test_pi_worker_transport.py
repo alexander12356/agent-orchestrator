@@ -7,7 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.config import settings
 from app.main import dispatcher
-from app.pi_worker_protocol import ACK, ASSIGN, PROGRESS, QUESTION, RESULT, ROSTER, SUBPROTOCOL, correlation
+from app.pi_worker_protocol import ACK, ASSIGN, PROGRESS, QUESTION, RESULT, ROSTER, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation
 from app.pi_worker_transport import PiWorkerTransport, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
 from app.worker_hub import hub
 
@@ -158,6 +158,43 @@ def test_roster_root_is_optional_validated_and_old_worker_keeps_working():
         await task
         assert call["run_id"] not in transport.active_agents
         assert transport.roots[call["run_id"]] == root
+
+    asyncio.run(scenario())
+
+
+def test_timeout_checkpointed_requires_capability_and_settles():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        # No capability: the distinct timeout-checkpointed result is ignored.
+        transport.receive(socket, {**ids, "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                                   "error": "timed out", "reason": "timeout"})
+        assert not task.done() and transport.pending is not None
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "timed out"})
+        await task
+
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="timeout_checkpointed")
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                                   "error": "Pi Unity phase timed out with a durable checkpoint",
+                                   "reason": "timeout"})
+        result = await task
+        assert result["status"] == TIMEOUT_CHECKPOINTED
+        assert result["reason"] == "timeout"
+        assert transport.pending is None
+        # The settled run ID must never be re-dispatched automatically.
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**call)
 
     asyncio.run(scenario())
 

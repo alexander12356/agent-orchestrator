@@ -15,7 +15,7 @@ from app import pi_route
 from app.config import settings
 from app.database import connect
 from app.main import dispatcher
-from app.pi_worker_protocol import QUESTION, RESULT, ROSTER, SUBPROTOCOL, correlation
+from app.pi_worker_protocol import QUESTION, RESULT, ROSTER, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation
 from app.pi_worker_transport import PiWorkerUncertain, pi_worker_transport
 
 REPO = "https://github.com/Owner/Unity.git"
@@ -995,6 +995,40 @@ def test_v2_control_continue_requeues_stopped_dispatch(client, harness):
         assignment = worker.receive_json()
         assert assignment["approved_plan"].startswith("# SDD")
         assert assignment["guard"] == {"repo": "owner/unity", "base": MAIN, "branch_exists": False}
+
+
+def test_v2_control_continue_timeout_resumes_same_run_once(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    headers = {"Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+               "X-Pi-Worker-Capabilities": "timeout_checkpointed"}
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        worker.send_json({**correlation(assignment), "type": RESULT,
+                          "status": TIMEOUT_CHECKPOINTED,
+                          "error": "Pi Unity phase timed out with a durable checkpoint",
+                          "reason": "timeout"})
+        held = phase(client, task, "operator")
+    assert held["pi"]["controls"]["continue"] == {"enabled": True, "kind": "worker_timeout_resume", "reason": None}
+    assert held["pi"]["controls"]["restart"]["enabled"] is False
+    wait(client, task, lambda _: task["id"] not in pi_route.pi_workflow.jobs)
+    result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                         json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+    assert result.status_code == 202, result.text
+    assert result.json() == {"action": "continue", "status": "resumed"}
+    with client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers=headers) as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        resume = next_assignment(worker)
+        assert resume["run_id"] == assignment["run_id"]
+        assert resume["prior_run"] == assignment["run_id"]
+        assert resume["prior_request_id"] == assignment["request_id"]
+        assert resume["request_id"] != assignment["request_id"]
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, resume, FIRST)
+        done = phase(client, task, "done")
+    assert done["pi"]["sha"] == done["pi"]["approved_sha"] == FIRST
+    assert len(harness.posts) == 1
 
 
 def test_v2_control_restart_replans_operator_checkpoint(client, harness, monkeypatch):

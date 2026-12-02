@@ -6,8 +6,9 @@ from typing import Any
 from uuid import uuid4
 
 from .pi_worker_protocol import (
-    ACK, ASSIGN, CAPABILITIES, PROGRESS, QUESTION, RESULT, ROSTER, SHA, VERSION, correlation,
-    parse_capabilities, valid_assignment, valid_progress, valid_questions, valid_safe_link,
+    ACK, ASSIGN, CAPABILITIES, PROGRESS, QUESTION, RESULT, ROSTER, SHA, TIMEOUT_CHECKPOINTED,
+    VERSION, correlation, parse_capabilities, valid_assignment, valid_progress, valid_questions,
+    valid_safe_link,
 )
 
 
@@ -188,6 +189,14 @@ class PiWorkerTransport:
                 if not isinstance(message.get("sha"), str) or not SHA.fullmatch(message["sha"]):
                     return
                 if not all(isinstance(message.get(key), str) for key in ("summary", "unity")):
+                    return
+            elif status == TIMEOUT_CHECKPOINTED:
+                # A confirmed, resumable timeout is a distinct result from the
+                # ordinary ``reason="timeout"`` failure and requires the Worker
+                # to advertise the matching capability.
+                if TIMEOUT_CHECKPOINTED not in self.capabilities:
+                    return
+                if not isinstance(message.get("error"), str):
                     return
             elif status not in ("failed", "uncertain") or not isinstance(message.get("error"), str):
                 return

@@ -298,6 +298,40 @@ const piPhases: Record<string, string> = {
   stopping: 'Остановка…', stopped: 'Остановлено', done: 'Черновик PR открыт',
 };
 
+// A confirmed Unity timeout checkpoint is the only continue capability that resumes an
+// already-saved realization; every other continue flow keeps the generic wording.
+const piContinueTimeoutKind = 'worker_timeout_resume';
+
+function piContinueLabel(control?: { enabled: boolean; kind?: string | null } | null) {
+  return control?.enabled && control.kind === piContinueTimeoutKind ? 'Продолжить с сохранённых файлов' : 'Продолжить';
+}
+
+const piStopReasonLabels: Record<string, string> = {
+  timeout: 'Тайм-аут выполнения',
+  provider: 'Сбой провайдера модели',
+  aborted: 'Запуск прерван',
+  disconnect: 'Соединение с исполнителем прервано',
+  unknown: 'Точная причина неизвестна',
+};
+
+const piStopReasonPattern = new RegExp(`(?<![a-z0-9_])(${Object.keys(piStopReasonLabels).join('|')})(?![a-z0-9_])`, 'i');
+
+function piStopReasonLabel(reason?: string | null) {
+  const detail = (reason ?? '').trim();
+  if (!detail) return 'Причина не указана';
+  const key = piStopReasonPattern.exec(detail)?.[1].toLowerCase();
+  return key ? piStopReasonLabels[key] : 'Причина не распознана — проверьте детали ниже';
+}
+
+function PiStopReason({ reason }: { reason?: string | null }) {
+  const detail = (reason ?? '').trim();
+  return <section aria-label="Причина остановки" className="border-b border-amber-700/60 bg-amber-950/30 px-4 py-3">
+    <div className="flex items-center gap-2 text-xs font-semibold text-amber-200"><CircleAlert size={15} className="shrink-0" aria-hidden="true"/><span>Причина остановки</span></div>
+    <p className="mt-1 text-xs text-amber-100">{piStopReasonLabel(detail)}</p>
+    {detail && <p className="mt-1 break-words text-[11px] text-amber-200/70">{detail}</p>}
+  </section>;
+}
+
 function PiRoster({ title, agents }: { title: string; agents: PiAgent[] }) {
   return <section className="rounded border border-slate-800 p-4"><h3>{title}</h3>
     {agents.length ? <ul>{agents.map(agent => <li key={agent.id} className="text-sm text-slate-400">{agent.type} · {agent.id}{agent.parent_id && ` ← ${agent.parent_id}`}</li>)}</ul>
@@ -351,6 +385,7 @@ function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reloa
   const status = task.merged_to_main ? 'Влито в main' : task.status === 'pi_queued' && task.dependencies.some(d => !d.merged_to_main)
     ? 'Ожидание зависимостей' : task.status === 'pi_queued' ? 'В очереди' : pi.stopping ? 'Остановка…' : piPhases[pi.phase] ?? pi.phase;
   const prStatus = task.merged_to_main ? 'Влито в main' : pi.phase === 'done' ? 'Черновик PR открыт' : pi.phase === 'pr' ? 'Открытие черновика PR' : 'Ожидается';
+  const held = ['operator', 'stopped'].includes(pi.phase) || ['needs_human', 'paused', 'error'].includes(task.status);
   const source = tab === 'documentation' ? 'server' as const : 'worker' as const;
   const roster = source === 'server' ? pi.server_agents : pi.worker_agents;
   const sourceRuns = useMemo(() => (pi.subagents ?? []).filter(agent => agent.source === source), [pi.subagents, source]);
@@ -404,11 +439,12 @@ function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reloa
         <span className="text-xs text-slate-400">PR: {prStatus}</span>
         {task.pr_url && <a className="text-xs text-indigo-400" href={task.pr_url} target="_blank" rel="noreferrer">Открыть PR</a>}
         {pi.controls && <div className="flex items-center gap-1" role="group" aria-label="Управление этапом">
-          <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.continue.enabled || continuing} title={pi.controls.continue.reason ?? undefined} onClick={() => runControl('continue')}>Продолжить</button>
+          <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.continue.enabled || continuing} title={pi.controls.continue.reason ?? undefined} onClick={() => runControl('continue')}>{piContinueLabel(pi.controls.continue)}</button>
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.restart.enabled || continuing} title={pi.controls.restart.reason ?? undefined} onClick={() => runControl('restart')}>Перезапустить</button>
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.stop.enabled || continuing} title={pi.controls.stop.reason ?? undefined} onClick={() => runControl('stop')}>Остановить</button>
         </div>}
       </div>
+      {held && <PiStopReason reason={task.hold_reason}/>}
       <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
         <PiV2Tree runsByRole={runsByRole} rosterByRole={rosterByRole} root={root} active={activeSource} runId={pi.run_id} source={source}/>
         <section className="border-t border-slate-800">

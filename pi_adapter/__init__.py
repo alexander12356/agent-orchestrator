@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping
@@ -180,11 +182,16 @@ async def run_pi(
     on_unity_request: Callable[[], Awaitable[str]] | None = None,
     session_id: str | None = None,
     persist_session: bool = False,
+    containment_id: str | None = None,
 ) -> PiResult:
     """Run in a trusted checkout. Roster callbacks are synchronous and must not block.
 
     The default is ephemeral. ``persist_session`` keeps a Pi session file so a later
     call can pass that ``session_id`` and continue the same conversation.
+
+    On Windows, ``containment_id`` is the name of a pre-created Job Object owned by
+    the caller. Pi is launched through a trusted helper that assigns it to that job
+    before it executes, so a timeout can be verifiably contained and stopped.
     """
     config = config or PiConfig()
     selected = config.default_alias if alias is None else alias
@@ -203,9 +210,13 @@ async def run_pi(
         args.extend(("--extension", str(_BRIDGE)))
     if on_unity_request is not None:
         args.extend(("--extension", str(_UNITY_TOOL)))
+    launch_args = args
+    if os.name == "nt" and containment_id:
+        launcher = Path(__file__).resolve().with_name("pi_job_launcher.py")
+        launch_args = [sys.executable, str(launcher), containment_id, *args]
     try:
         process = await asyncio.create_subprocess_exec(
-            *args, cwd=Path(checkout).resolve(strict=True),
+            *launch_args, cwd=Path(checkout).resolve(strict=True),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
         )
