@@ -288,6 +288,8 @@ class PiWorkflow:
         worker_question = (row["phase"] == "operator" and state.get("held_from") == "submitted_question")
         return dict(phase=row["phase"], route_version=version, sha=state.get("sha"),
                     approved_sha=state.get("approved_sha"), run_id=run_id,
+                    held_from=state.get("held_from"),
+                    worker_failure_reason=state.get("worker_failure_reason"),
                     questions=state.get("questions") if published else None,
                     answers=state.get("answers") if published else None,
                     worker_questions=state.get("worker_questions") if worker_question else None,

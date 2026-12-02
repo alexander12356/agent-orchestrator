@@ -539,6 +539,16 @@ def test_v2_worker_failure_reason_reaches_operator_without_secrets(client, harne
     assert held["hold_reason"] == "Unity failed (timeout); reconcile before retrying"
     assert "phase failed" not in held["hold_reason"]
     assert "pi" not in held["hold_reason"]
+    assert held["pi"]["held_from"] == "submitted"
+    assert held["pi"]["worker_failure_reason"] == "timeout"
+    assert "phase failed" not in json.dumps(held["pi"])
+
+
+def test_v2_view_held_from_and_failure_reason_are_null_while_running(client, harness):
+    task = create(client)
+    view = phase(client, task, "dispatch")
+    assert "held_from" in view["pi"] and view["pi"]["held_from"] is None
+    assert "worker_failure_reason" in view["pi"] and view["pi"]["worker_failure_reason"] is None
 
 
 def test_transport_timeout_coordination_requires_explicit_margin(monkeypatch):

@@ -15,6 +15,9 @@ export const piControl = (taskId: number, action: PiControlAction, checkpoint?: 
     body: JSON.stringify({ action, checkpoint }),
   });
 
+export const piResume = (taskId: number, body: { run_id?: string | null; confirmed_sha?: string; retry_worker?: boolean }) =>
+  api<{ ok: boolean }>(`/tasks/${taskId}/pi/resume`, { method: 'POST', body: JSON.stringify(body) });
+
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(base + path, { ...options, headers: { 'Content-Type': 'application/json', ...options?.headers } });
   if (!response.ok) {

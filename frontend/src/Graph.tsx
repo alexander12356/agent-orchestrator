@@ -2,7 +2,7 @@ import TokenUsage from './TokenUsage';
 import { Background, Controls, Edge, Handle, MarkerType, Node, NodeProps, Position, ReactFlow } from '@xyflow/react';
 import { CheckCircle2, Circle, CircleAlert, CirclePause, Clock, Flame, GitPullRequest, LoaderCircle, Lock, UserRound } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, fmtTokens, piControl, spentTokens, sumUsage } from './api';
+import { api, fmtTokens, piControl, piResume, spentTokens, sumUsage } from './api';
 import { Avatar, QuestionIcon } from './components';
 import ArtifactEdge from './ArtifactEdge';
 import Inspector, { InspectorTab } from './Inspector';
@@ -332,6 +332,61 @@ function PiStopReason({ reason }: { reason?: string | null }) {
   </section>;
 }
 
+// A submitted Pi task whose worker never reported a confirmed commit needs an operator
+// decision: either a full worker re-run or a manually verified SHA.
+export function piReconcileVisible(pi: Pick<PiTask, 'phase' | 'held_from' | 'run_id'>) {
+  return pi.phase === 'operator' && pi.held_from === 'submitted' && typeof pi.run_id === 'string' && pi.run_id.length > 0;
+}
+
+export function isValidSha(value: string) {
+  return /^[0-9a-f]{40}$/.test(normalizeSha(value));
+}
+
+function normalizeSha(value: string) {
+  return value.trim().toLowerCase();
+}
+
+export function piWorkerFailureLabel(reason?: string | null) {
+  const key = (reason ?? '').trim().toLowerCase();
+  const label: string | undefined = piStopReasonLabels[key];
+  return label ?? piStopReasonLabels.unknown;
+}
+
+function PiReconcileWorker({ task, pi, reload, notify, workerOnline }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void; workerOnline?: boolean | null }) {
+  const [sha, setSha] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function retryWorker() {
+    if (!window.confirm('Запустить воркера заново с тем же утверждённым планом? Это полный повторный прогон.')) return;
+    setBusy(true);
+    try {
+      await piResume(task.id, { run_id: pi.run_id, retry_worker: true });
+      notify('Воркер поставлен в очередь на повторный прогон' + (workerOnline === false ? '; запустится автоматически при подключении Pi Worker' : ''));
+      reload();
+    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+  async function confirmSha() {
+    if (!isValidSha(sha)) { notify('Введите полный 40-символьный SHA'); return; }
+    setBusy(true);
+    try {
+      await piResume(task.id, { run_id: pi.run_id, confirmed_sha: normalizeSha(sha) });
+      notify('SHA подтверждён — открывается черновик PR');
+      reload();
+    } catch (error) { notify(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+  return <section aria-label="Сверка результата Unity Worker" className="border-b border-amber-700/60 bg-amber-950/30 px-4 py-3">
+    <div className="flex items-center gap-2 text-xs font-semibold text-amber-200"><CircleAlert size={15} className="shrink-0" aria-hidden="true"/><span>Сверка результата Unity Worker</span></div>
+    <p className="mt-1 text-xs text-amber-100">Причина: {piWorkerFailureLabel(pi.worker_failure_reason)}</p>
+    <p className="mt-1 text-[11px] text-amber-200/70">Воркер не вернул подтверждённый коммит. Проверьте журнал воркера и ветку задачи на remote, затем выберите одно действие.</p>
+    <div className="mt-3 flex flex-wrap items-end gap-2">
+      <button className="btn !px-2 !py-1 text-[11px]" disabled={busy} title="Новый полный прогон воркера с тем же утверждённым планом (новый run_id)" onClick={retryWorker}>Повторить воркера</button>
+      <input className="!w-auto min-w-64 !px-2 !py-1 font-mono text-[11px]" placeholder="SHA успешного коммита (40 hex)" value={sha} onChange={event => setSha(event.target.value)} aria-label="SHA успешного коммита"/>
+      <button className="btn !px-2 !py-1 text-[11px]" disabled={busy} title="Ветка на remote должна указывать на этот SHA; откроется черновик PR без отдельного ревью" onClick={confirmSha}>Подтвердить SHA</button>
+    </div>
+  </section>;
+}
+
 function PiRoster({ title, agents }: { title: string; agents: PiAgent[] }) {
   return <section className="rounded border border-slate-800 p-4"><h3>{title}</h3>
     {agents.length ? <ul>{agents.map(agent => <li key={agent.id} className="text-sm text-slate-400">{agent.type} · {agent.id}{agent.parent_id && ` ← ${agent.parent_id}`}</li>)}</ul>
@@ -378,7 +433,7 @@ function PiQuestions({ pi }: { pi: PiTask }) {
   </section>;
 }
 
-function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void }) {
+function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi: PiTask; reload: () => void; notify: (message: string) => void; workerHealth?: { pi_worker_online?: boolean } | null }) {
   const [tab, setTab] = useState<'documentation' | 'implementation'>('documentation');
   const [continuing, setContinuing] = useState(false);
   useEffect(() => setTab('documentation'), [task.id]);
@@ -444,7 +499,11 @@ function PiV2Graph({ task, pi, reload, notify }: { task: Task; pi: PiTask; reloa
           <button className="btn !px-2 !py-1 text-[11px]" disabled={!pi.controls.stop.enabled || continuing} title={pi.controls.stop.reason ?? undefined} onClick={() => runControl('stop')}>Остановить</button>
         </div>}
       </div>
+      {pi.phase === 'dispatch' && workerHealth?.pi_worker_online === false && <section aria-label="Pi Worker отключён" className="border-b border-amber-700/60 bg-amber-950/30 px-4 py-3">
+        <div className="flex items-center gap-2 text-xs font-semibold text-amber-200"><CircleAlert size={15} className="shrink-0" aria-hidden="true"/><span>Pi Worker отключён: назначение будет отправлено автоматически при его подключении.</span></div>
+      </section>}
       {held && <PiStopReason reason={task.hold_reason}/>}
+      {piReconcileVisible(pi) && <PiReconcileWorker task={task} pi={pi} reload={reload} notify={notify} workerOnline={workerHealth?.pi_worker_online}/>}
       <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
         <PiV2Tree runsByRole={runsByRole} rosterByRole={rosterByRole} root={root} active={activeSource} runId={pi.run_id} source={source}/>
         <section className="border-t border-slate-800">
@@ -518,7 +577,7 @@ export default function Graph({ task, tasks, agents, reload, selectTask, notify,
   }, [task, runs, selectedEdge, openArtifactEdge]);
   return <main className="flex h-[calc(100vh-65px)] flex-col">
     <header className="flex items-center justify-between border-b border-slate-800 bg-slate-950/40 px-5 py-3"><div className="flex items-center gap-3"><GitPullRequest size={18} className="text-indigo-400"/><select className="!w-auto min-w-64 !border-0 !bg-transparent !py-1 text-sm font-medium" value={task.id} onChange={e => selectTask(Number(e.target.value))}>{tasks.map(t => <option key={t.id} value={t.id}>#{t.id} {t.title}</option>)}</select></div><div className="flex flex-wrap items-center justify-end gap-2">{(task.execution_mode === 'pi' || task.pi_available) && <WorkerStatus mode="pi" online={workerHealth?.pi_worker_online}/>}{task.pi_available && <button disabled={startingPi} onClick={startPi}>Запустить через Pi</button>}{!task.pi && <TokenUsage usage={task}/>}{!task.pi && !!task.token_budget_effective && <span className="badge badge-orange">Бюджет {fmtTokens(task.token_budget_effective)}</span>}</div></header>
-    {task.pi ? (task.pi.route_version ?? 1) >= 2 ? <PiV2Graph task={task} pi={task.pi} reload={reload} notify={notify}/> : <PiGraph task={task} pi={task.pi} reload={reload} notify={notify}/> : <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,7fr)_minmax(330px,3fr)]">
+    {task.pi ? (task.pi.route_version ?? 1) >= 2 ? <PiV2Graph task={task} pi={task.pi} reload={reload} notify={notify} workerHealth={workerHealth}/> : <PiGraph task={task} pi={task.pi} reload={reload} notify={notify}/> : <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,7fr)_minmax(330px,3fr)]">
       <div className="relative min-h-[400px] border-r border-slate-800"><ReactFlow key={task.id} nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView minZoom={.25} maxZoom={1.5} nodesDraggable={false} nodesConnectable={false} onNodeClick={(_, node) => { setSelectedStage(Number(node.id)); setSelectedEdge(''); setInspectorTab('stage'); }} onEdgeClick={(_, edge) => openArtifactEdge(edge.id, Number(edge.source), Number(edge.target))} colorMode="dark"><Background color="#1c2940" gap={24}/><Controls/></ReactFlow></div>
       <aside className="scrollbar min-h-0 overflow-y-auto bg-[#0d1524]"><Inspector key={task.id} task={task} stage={selectedStage} tab={inspectorTab} onTabChange={setInspectorTab} reload={reload} notify={notify}/></aside>
     </div>}
