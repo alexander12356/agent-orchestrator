@@ -2817,3 +2817,1152 @@ def test_pi_resume_invalid_question_payload_fails_before_unity(tmp_path, monkeyp
         assert journal['status'] == 'failed'
 
     asyncio.run(scenario())
+
+
+PI_STOP_SESSION = "11111111-1111-4111-8111-111111111111"
+
+
+def _pi_stopped_tree_proof(run_id, request_id):
+    """Platform-shaped saved stop proof that Continue is allowed to accept."""
+    if os.name == "nt":
+        return {"job_name": "orchestrator-pi-test", "run_id": run_id, "request_id": request_id,
+                "verified": "zero-active-processes"}
+    return {"pid": 10, "pgid": 10, "sid": 10, "starttime": 1234, "run_id": run_id,
+            "request_id": request_id, "verified": "zero-live-processes"}
+
+
+def _pi_ids(message):
+    return {key: message[key] for key in ("version", "run_id", "request_id", "task_id")}
+
+
+def _pi_stop_frame(message):
+    return {"type": "PI_UNITY_STOP", **_pi_ids(message)}
+
+
+def _pi_stop_worker(tmp_path):
+    return module.UnityWorker(SimpleNamespace(server="ws://example/ws/worker", token="fake",
+                                              repo=tmp_path, worktrees=tmp_path / "worktrees",
+                                              unity="fake-unity", pi_config=module.PiConfig()))
+
+
+def _arm_pi_stop(worker, message):
+    stop = module.PiAttemptStop(_pi_ids(message), message.get("accept"))
+    worker._pi_attempt_stop = stop
+    return stop
+
+
+def test_pi_worker_advertises_stop_checkpointed():
+    tokens = module.PI_CAPABILITY_TOKENS.split(",")
+    assert "timeout_checkpointed" in tokens
+    assert "stop_checkpointed" in tokens
+    assert module.PI_CAPABILITY_HEADER == "X-Pi-Worker-Capabilities"
+
+
+def test_pi_attempt_stop_matches_only_the_current_attempt():
+    from uuid import uuid4
+
+    ids = {"version": 1, "run_id": uuid4().hex, "request_id": uuid4().hex, "task_id": 7}
+    frame = {"type": "PI_UNITY_STOP", **ids}
+    stop = module.PiAttemptStop(ids, ["stop_checkpointed"])
+    assert stop.request(frame)
+    assert stop.requested and stop.event.is_set()
+    assert not stop.request(frame)
+    disabled = module.PiAttemptStop(ids, ["timeout_checkpointed"])
+    assert not disabled.request(frame) and not disabled.event.is_set()
+    closed = module.PiAttemptStop(ids, ["stop_checkpointed"])
+    closed.close()
+    assert not closed.request(frame)
+    stale = module.PiAttemptStop(ids, ["stop_checkpointed"])
+    for bad in ({**frame, "request_id": uuid4().hex}, {**frame, "run_id": uuid4().hex},
+                {**frame, "version": 2}, {**frame, "task_id": True},
+                {key: value for key, value in frame.items() if key != "request_id"}):
+        assert not stale.request(bad)
+    assert not stale.event.is_set()
+
+
+def test_pi_stop_checkpoint_order_and_single_terminal(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from backend.app.pi_worker_protocol import valid_stopped_result
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.checked = AsyncMock(return_value="")
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        stop = _arm_pi_stop(worker, request)
+        order = []
+        messages = []
+
+        async def confirm(path, *, run_id=None, request_id=None):
+            order.append("proof")
+            assert order == ["shutdown", "proof"]
+            assert run_id == request["run_id"] and request_id == request["request_id"]
+            assert "end" not in order
+            return {"job_name": "orchestrator-pi-test", "run_id": run_id, "request_id": request_id,
+                    "verified": "zero-active-processes"}
+
+        real_end = worker._end_pi_containment
+
+        def end(run_id, request_id):
+            order.append("end")
+            assert "proof" in order and "journal" in order and "result" not in order
+            return real_end(run_id, request_id)
+
+        real_write = worker.write_pi_journal
+
+        def write(run_id, data):
+            if data.get("status") == "pi_stopped":
+                order.append("journal")
+                assert data["pi_session"] == PI_STOP_SESSION
+                assert "proof" in order and "result" not in order and "end" not in order
+            real_write(run_id, data)
+
+        async def send(message):
+            messages.append(message)
+            if message.get("type") == "PI_UNITY_ROSTER" and message.get("active_agents") == []:
+                order.append("roster")
+                assert "journal" in order and "result" not in order and "end" not in order
+                raise RuntimeError("roster cleanup failed")
+            if message.get("status") == "stopped_checkpointed":
+                order.append("result")
+                assert "journal" in order and "end" in order
+
+        worker.confirm_pi_process_tree_stopped = confirm
+        worker._end_pi_containment = end
+        worker.write_pi_journal = write
+        worker.send = send
+        started = asyncio.Event()
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            kwargs["on_session"](PI_STOP_SESSION)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                order.append("shutdown")
+                raise
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        task = asyncio.create_task(worker.assign_pi(request))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert stop.request(_pi_stop_frame(request))
+        assert not stop.request(_pi_stop_frame(request))
+        await asyncio.wait_for(task, timeout=2)
+        assert order == ["shutdown", "proof", "journal", "roster", "end", "result"]
+        results = [message for message in messages if message.get("type") == "PI_UNITY_RESULT"]
+        assert results == [{
+            "type": "PI_UNITY_RESULT", "version": 1, "run_id": request["run_id"],
+            "request_id": request["request_id"], "task_id": 1, "status": "stopped_checkpointed",
+        }]
+        assert valid_stopped_result(results[0])
+        assert "reason" not in results[0] and "error" not in results[0]
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{request['run_id']}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_stopped"
+        assert saved["pi_session"] == PI_STOP_SESSION
+        checkpoint = saved["checkpoint"]
+        assert checkpoint["phase"] == "pi_stopped"
+        assert checkpoint["task_id"] == 1 and checkpoint["run_id"] == request["run_id"]
+        assert checkpoint["request_id"] == request["request_id"]
+        assert checkpoint["repo"] == "owner/unity"
+        assert checkpoint["ref"] == "refs/heads/Agent-Orchestrator/task-1"
+        assert checkpoint["base"] == base and checkpoint["head"] == base
+        assert checkpoint["lease"] == {"branch_exists": True, "base": base}
+        assert checkpoint["fingerprint"] == {"marker": "fp"}
+        assert checkpoint["process_tree"]["run_id"] == request["run_id"]
+        assert checkpoint["process_tree"]["request_id"] == request["request_id"]
+        assert "reason" not in saved
+
+    asyncio.run(scenario())
+
+
+def test_pi_stop_next_assign_is_not_rejected_while_terminal_is_sending(tmp_path, monkeypatch):
+    """Backend may ASSIGN as soon as it sees stopped_checkpointed; do not reject it."""
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.checked = AsyncMock(return_value="")
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "job_name": "orchestrator-pi-test", "run_id": "pending", "request_id": "pending",
+            "verified": "zero-active-processes"})
+        first = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                     request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                     approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                     guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        second = dict(first, task_id=2, run_id=uuid4().hex, request_id=uuid4().hex,
+                      branch_name="Agent-Orchestrator/task-2")
+        seen = {"second": False, "rejected": False}
+        second_started = asyncio.Event()
+        release_send = asyncio.Event()
+        entered_send = asyncio.Event()
+        pulled_second = asyncio.Event()
+        original = worker.assign_pi
+
+        async def assign_pi(message):
+            if message["request_id"] == second["request_id"]:
+                seen["second"] = True
+                second_started.set()
+                return
+            await original(message)
+
+        worker.assign_pi = assign_pi
+        started = asyncio.Event()
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            kwargs["on_session"](PI_STOP_SESSION)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                raise
+
+        class Socket:
+            subprotocol = module.PI_SUBPROTOCOL
+
+            def __init__(self):
+                self.inbox = asyncio.Queue()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.inbox.get()
+                if item is None:
+                    raise StopAsyncIteration
+                try:
+                    message = json.loads(item)
+                except ValueError:
+                    message = None
+                if isinstance(message, dict) and message.get("request_id") == second["request_id"]:
+                    pulled_second.set()
+                return item
+
+            async def send(self, raw):
+                message = json.loads(raw)
+                if (message.get("status") == "uncertain"
+                        and message.get("error") == "Pi Unity Worker already has an active assignment"):
+                    seen["rejected"] = True
+                if message.get("status") != "stopped_checkpointed":
+                    return
+                await self.inbox.put(json.dumps(second))
+                entered_send.set()
+                await release_send.wait()
+
+        socket = Socket()
+
+        def connect(url, *, additional_headers, subprotocols, ping_interval):
+            assert subprotocols == [module.PI_SUBPROTOCOL]
+            return socket
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        monkeypatch.setattr(module.websockets, "connect", connect)
+        connection = asyncio.create_task(worker.connect_pi())
+        await socket.inbox.put(json.dumps(first))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await socket.inbox.put(json.dumps(_pi_stop_frame(first)))
+        await asyncio.wait_for(entered_send.wait(), timeout=2)
+        await asyncio.wait_for(pulled_second.wait(), timeout=2)
+        await asyncio.sleep(0)
+        assert not seen["rejected"]
+        assert seen["second"] is False
+        release_send.set()
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        assert seen["second"] is True
+        assert not seen["rejected"]
+        await socket.inbox.put(None)
+        await asyncio.wait_for(connection, timeout=2)
+
+    asyncio.run(scenario())
+
+
+def test_pi_stop_ignores_foreign_frames_and_loses_to_a_finished_runner(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError, PiResult
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        checkout = tmp_path / "checkout"
+        base, sha = "a" * 40, "b" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "run_id": "x", "request_id": "y", "verified": "zero-active-processes"})
+
+        async def checked(argv, cwd):
+            return sha if argv[1] == "rev-parse" else ""
+
+        worker.checked = checked
+        unity_started = asyncio.Event()
+        unity_release = asyncio.Event()
+
+        async def execute(command):
+            unity_started.set()
+            await unity_release.wait()
+            return (0, "")
+
+        worker.execute = execute
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        stop = _arm_pi_stop(worker, request)
+        foreign = {**_pi_stop_frame(request), "request_id": uuid4().hex}
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            assert not stop.request(foreign)
+            assert not stop.event.is_set()
+            kwargs["on_session"](PI_STOP_SESSION)
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        task = asyncio.create_task(worker.assign_pi(request))
+        await asyncio.wait_for(unity_started.wait(), timeout=2)
+        assert stop.closed
+        assert not stop.request(_pi_stop_frame(request))
+        unity_release.set()
+        await asyncio.wait_for(task, timeout=2)
+        result = [call.args[0] for call in worker.send.call_args_list if call.args[0].get("type") == "PI_UNITY_RESULT"][-1]
+        assert result["status"] == "completed"
+        assert result["status"] != "stopped_checkpointed"
+        worker.commit_pi_worktree.assert_awaited()
+        worker.confirm_pi_process_tree_stopped.assert_not_awaited()
+
+        worker.send.reset_mock()
+        deadline = dict(request, run_id=uuid4().hex, request_id=uuid4().hex)
+        deadline_stop = _arm_pi_stop(worker, deadline)
+        deadline_stop.event.set()
+        deadline_stop.requested = True
+
+        async def deadline_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
+                              on_root_snapshot=None, containment_id=None, **kwargs):
+            kwargs["on_session"](PI_STOP_SESSION)
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", deadline_pi)
+        deadline["accept"] = ["stop_checkpointed", "timeout_checkpointed"]
+        deadline_stop.enabled = True
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "run_id": deadline["run_id"], "request_id": deadline["request_id"],
+            "verified": "zero-active-processes"})
+        await worker.assign_pi(deadline)
+        results = [call.args[0] for call in worker.send.call_args_list if call.args[0].get("type") == "PI_UNITY_RESULT"]
+        assert len(results) == 1
+        assert results[0]["status"] == "timeout_checkpointed"
+        assert results[0]["reason"] == "timeout"
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{deadline['run_id']}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_timeout"
+
+    asyncio.run(scenario())
+
+
+def test_pi_stop_and_deadline_race_keeps_one_winner(tmp_path, monkeypatch):
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        order = []
+        started = asyncio.Event()
+
+        async def fake_pi(path, prompt, *, config, containment_id=None, **kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                order.append("shutdown")
+                raise
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        ids = {"version": 1, "run_id": "a" * 32, "request_id": "b" * 32, "task_id": 1}
+        stop = module.PiAttemptStop(ids, ["stop_checkpointed"])
+        deadline = asyncio.Event()
+        deadline.set()
+        task = asyncio.create_task(worker.run_pi_with_soft_deadline(
+            tmp_path, "prompt", stop=stop, deadline=deadline))
+        with pytest.raises(PiError) as caught:
+            await task
+        assert caught.value.reason == "timeout"
+        assert order == ["shutdown"]
+
+        order.clear()
+        stop = module.PiAttemptStop(ids, ["stop_checkpointed"])
+        deadline = asyncio.Event()
+        deadline.set()
+        assert stop.request({"type": "PI_UNITY_STOP", **ids})
+        task = asyncio.create_task(worker.run_pi_with_soft_deadline(
+            tmp_path, "prompt", stop=stop, deadline=deadline))
+        with pytest.raises(module.PiOperatorStop):
+            await task
+        assert order == ["shutdown"]
+
+    asyncio.run(scenario())
+
+
+def test_pi_socket_stop_ignores_stale_frames_for_the_next_attempt(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        first_started, first_finished, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release = asyncio.Event()
+        seen = {"count": 0}
+        first = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                     request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                     approved_plan="plan", review_notes="", accept=["stop_checkpointed"])
+        second = dict(first, request_id=uuid4().hex, accept=["timeout_checkpointed"])
+
+        async def assign_pi(message):
+            seen["count"] += 1
+            try:
+                if seen["count"] == 1:
+                    first_started.set()
+                    await release.wait()
+                else:
+                    second_started.set()
+            finally:
+                if seen["count"] == 1:
+                    first_finished.set()
+
+        class Socket:
+            subprotocol = module.PI_SUBPROTOCOL
+
+            def __init__(self):
+                self.inbox = asyncio.Queue()
+                self.headers = None
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.inbox.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+            async def send(self, raw):
+                return None
+
+        socket = Socket()
+
+        def connect(url, *, additional_headers, subprotocols, ping_interval):
+            socket.headers = additional_headers
+            assert subprotocols == [module.PI_SUBPROTOCOL]
+            return socket
+
+        worker.assign_pi = AsyncMock(side_effect=assign_pi)
+        monkeypatch.setattr(module.websockets, "connect", connect)
+        connection = asyncio.create_task(worker.connect_pi())
+        await socket.inbox.put(json.dumps(first))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        header = socket.headers[module.PI_CAPABILITY_HEADER]
+        assert "stop_checkpointed" in header.split(",")
+        assert "timeout_checkpointed" in header.split(",")
+        current = worker._pi_attempt_stop
+        assert current.enabled
+        await socket.inbox.put(json.dumps({**_pi_stop_frame(first), "request_id": uuid4().hex}))
+        await socket.inbox.put(json.dumps({**_pi_stop_frame(first), "version": 2}))
+        await socket.inbox.put(json.dumps({**_pi_stop_frame(first), "task_id": True}))
+        await socket.inbox.put(json.dumps(_pi_stop_frame(first)))
+        await socket.inbox.put(json.dumps(_pi_stop_frame(first)))
+        await asyncio.wait_for(current.event.wait(), timeout=2)
+        assert current.requested
+        release.set()
+        await asyncio.wait_for(first_finished.wait(), timeout=2)
+        await socket.inbox.put(json.dumps(_pi_stop_frame(first)))
+        await socket.inbox.put(json.dumps(second))
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        nxt = worker._pi_attempt_stop
+        assert nxt is not current and not nxt.enabled and not nxt.event.is_set()
+        await socket.inbox.put(json.dumps(_pi_stop_frame(first)))
+        await socket.inbox.put(json.dumps(_pi_stop_frame(second)))
+        await socket.inbox.put(None)
+        await asyncio.wait_for(connection, timeout=2)
+        assert not nxt.event.is_set()
+        assert seen["count"] == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["no_session", "no_proof", "no_session_no_proof", "write_error"])
+def test_pi_stop_without_session_proof_or_journal_is_not_checkpointed(tmp_path, monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        checkout = tmp_path / "checkout"
+        base = "a" * 40
+        worker.prepare_pi_worktree = AsyncMock(return_value=(checkout, base))
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.checked = AsyncMock(return_value="")
+        proved = mode not in ("no_proof", "no_session_no_proof")
+        proof = {"run_id": None, "request_id": None, "verified": "zero-active-processes"}
+        order = []
+        messages = []
+
+        async def confirm(path, *, run_id=None, request_id=None):
+            order.append("proof")
+            assert "end" not in order and "result" not in order
+            assert run_id == request["run_id"] and request_id == request["request_id"]
+            return proof if proved else None
+
+        real_end = worker._end_pi_containment
+
+        def end(run_id, request_id):
+            order.append("end")
+            assert "proof" in order and "result" not in order
+            return real_end(run_id, request_id)
+
+        async def send(message):
+            messages.append(message)
+            if message.get("type") == "PI_UNITY_RESULT":
+                order.append("result")
+                assert order == ["proof", "end", "result"]
+
+        worker.confirm_pi_process_tree_stopped = confirm
+        worker._end_pi_containment = end
+        worker.send = send
+        request = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=uuid4().hex,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        stop = _arm_pi_stop(worker, request)
+        if mode == "write_error":
+            real_write = worker.write_pi_journal
+
+            def write(run_id, data):
+                if data.get("status") == "pi_stopped":
+                    raise OSError("disk full")
+                real_write(run_id, data)
+
+            worker.write_pi_journal = write
+        started = asyncio.Event()
+
+        async def fake_pi(path, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            if mode not in ("no_session", "no_session_no_proof"):
+                kwargs["on_session"](PI_STOP_SESSION)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                raise
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        task = asyncio.create_task(worker.assign_pi(request))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert stop.request(_pi_stop_frame(request))
+        await asyncio.wait_for(task, timeout=2)
+        results = [message for message in messages if message.get("type") == "PI_UNITY_RESULT"]
+        assert len(results) == 1
+        result = results[0]
+        assert result["status"] != "stopped_checkpointed"
+        assert result["reason"] != "timeout"
+        assert result["run_id"] == request["run_id"] and result["request_id"] == request["request_id"]
+        assert order == ["proof", "end", "result"]
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{request['run_id']}.json").read_text(encoding="utf-8"))
+        assert saved["status"] != "pi_stopped"
+        if mode == "no_session":
+            assert result["status"] == "failed"
+            assert result["error"] == "Pi Unity stop has no persisted session"
+            assert result["reason"] == "unknown"
+        elif mode in ("no_proof", "no_session_no_proof"):
+            assert result["status"] == "uncertain"
+            assert result["error"] == "Pi Unity stop was not confirmed"
+            assert result["reason"] == "unknown"
+        else:
+            assert result["status"] == "uncertain"
+            assert result["error"] == "Pi Unity stop checkpoint could not be saved"
+            assert result["reason"] == "unknown"
+
+    asyncio.run(scenario())
+
+
+def test_pi_stop_resume_reuses_session_once(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base, sha = "a" * 40, "b" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+            "process_tree": _pi_stopped_tree_proof(run_id, prior_request_id),
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint, pi_session=PI_STOP_SESSION)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.commit_pi_worktree = AsyncMock()
+        worker.send = AsyncMock()
+        worker.execute = AsyncMock(return_value=(0, ""))
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=checkpoint["process_tree"])
+
+        async def checked(argv, cwd):
+            return sha if argv[1] == "rev-parse" else ""
+
+        worker.checked = checked
+        seen = {}
+
+        async def fake_pi(path_arg, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            seen["session_id"] = kwargs.get("session_id")
+            seen["path"] = path_arg
+            seen["calls"] = seen.get("calls", 0) + 1
+            assert "stopped by the operator" in prompt
+            assert "continuation of the same session" in prompt
+            return PiResult("started", "implemented", "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        result = [call.args[0] for call in worker.send.call_args_list if call.args[0]["type"] == "PI_UNITY_RESULT"][-1]
+        assert result["status"] == "completed"
+        assert seen["session_id"] == PI_STOP_SESSION
+        assert seen["path"] == path
+        assert seen["calls"] == 1
+        worker.prepare_pi_worktree.assert_not_awaited()
+        journal = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert journal["pi_session"] == PI_STOP_SESSION
+        assert journal["resume_request_id"] == message["request_id"]
+        assert journal["status"] == "completed"
+
+        worker.send.reset_mock()
+        again = dict(message, request_id=uuid4().hex)
+        await worker.assign_pi(again)
+        refused = worker.send.call_args.args[0]
+        assert refused["type"] == "PI_UNITY_RESULT"
+        assert refused["status"] in ("failed", "uncertain")
+        assert seen["calls"] == 1
+        worker.prepare_pi_worktree.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["missing", "proof", "fingerprint", "prior"])
+def test_pi_stop_resume_refuses_without_starting_pi(tmp_path, monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        if mode != "missing":
+            _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint,
+                                 pi_session=PI_STOP_SESSION)
+            before = (worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8")
+        else:
+            before = None
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "other"} if mode == "fingerprint" else {"marker": "fp"})
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.execute = AsyncMock()
+        worker.send = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=False if mode == "proof" else True)
+        run_pi_mock = AsyncMock()
+        monkeypatch.setattr(module, "run_pi", run_pi_mock)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       prior_run=run_id,
+                       prior_request_id=uuid4().hex if mode == "prior" else prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] in ("failed", "uncertain")
+        assert result["status"] != "stopped_checkpointed"
+        run_pi_mock.assert_not_awaited()
+        worker.prepare_pi_worktree.assert_not_awaited()
+        worker.execute.assert_not_awaited()
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        if before is None:
+            assert not journal.exists()
+        else:
+            assert journal.read_text(encoding="utf-8") == before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["missing", "unverified_job", "process_without_tree", "mismatched_tree"])
+def test_pi_stop_resume_rejects_invalid_saved_proof(tmp_path, monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        process = None
+        platform = "nt"
+        if mode == "unverified_job":
+            checkpoint["process_tree"] = {
+                "job_name": "orchestrator-pi-missing", "run_id": run_id,
+                "request_id": prior_request_id,
+            }
+        elif mode == "process_without_tree":
+            platform = "posix"
+            process = {"pid": 10, "pgid": 10, "sid": 10, "starttime": 1234}
+        elif mode == "mismatched_tree":
+            platform = "posix"
+            process = {"pid": 10, "pgid": 10, "sid": 10, "starttime": 1234}
+            checkpoint["process_tree"] = {
+                "pid": 10, "pgid": 99, "sid": 10, "starttime": 1234,
+                "run_id": run_id, "request_id": prior_request_id,
+                "verified": "zero-live-processes",
+            }
+        # Do not flip os.name: pathlib then refuses Windows Path.resolve().
+        # Resume still calls the real gate; only the host rule is selected.
+        real_proof = worker.saved_pi_stopped_proof_ok
+
+        def proof_for_host(data, run_id, request_id, platform=platform):
+            return real_proof(data, run_id, request_id, platform=platform)
+
+        worker.saved_pi_stopped_proof_ok = proof_for_host
+        _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint,
+                             pi_session=PI_STOP_SESSION, process=process)
+        journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+        before = journal.read_text(encoding="utf-8")
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.execute = AsyncMock()
+        worker.send = AsyncMock()
+        # A loose confirm must not hide a bad saved proof.
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+        run_pi_mock = AsyncMock()
+        monkeypatch.setattr(module, "run_pi", run_pi_mock)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        result = worker.send.call_args.args[0]
+        assert result["type"] == "PI_UNITY_RESULT"
+        assert result["status"] == "uncertain"
+        assert result["error"] == "Pi resume checkpoint is not available for this resume"
+        run_pi_mock.assert_not_awaited()
+        worker.prepare_pi_worktree.assert_not_awaited()
+        worker.execute.assert_not_awaited()
+        worker.confirm_pi_process_tree_stopped.assert_not_awaited()
+        assert journal.read_text(encoding="utf-8") == before
+        assert "resume_request_id" not in json.loads(before)
+
+    asyncio.run(scenario())
+
+
+def test_saved_stop_proof_rules_are_split_from_timeout_journals():
+    worker = _pi_stop_worker(Path("."))
+    run_id, request_id = "a" * 32, "b" * 32
+    posix_process = {"pid": 10, "pgid": 10, "sid": 10, "starttime": 1234}
+    missing = {"status": "pi_stopped", "process": posix_process, "checkpoint": {}}
+    assert worker.saved_pi_stopped_proof_ok(missing, run_id, request_id, platform="posix") is False
+    assert worker.saved_pi_stopped_proof_ok(missing, run_id, request_id, platform="nt") is False
+    mismatched = {
+        "status": "pi_stopped",
+        "process": posix_process,
+        "checkpoint": {"process_tree": {
+            "pid": 10, "pgid": 99, "sid": 10, "starttime": 1234,
+            "run_id": run_id, "request_id": request_id, "verified": "zero-live-processes",
+        }},
+    }
+    assert worker.saved_pi_stopped_proof_ok(mismatched, run_id, request_id, platform="posix") is False
+    unverified = {
+        "status": "pi_stopped",
+        "checkpoint": {"process_tree": {
+            "job_name": "orchestrator-pi-missing", "run_id": run_id, "request_id": request_id,
+        }},
+    }
+    assert worker.saved_pi_stopped_proof_ok(unverified, run_id, request_id, platform="nt") is False
+    bound = {
+        "status": "pi_stopped",
+        "process": posix_process,
+        "checkpoint": {"process_tree": {
+            **posix_process, "run_id": run_id, "request_id": request_id,
+            "verified": "zero-live-processes",
+        }},
+    }
+    assert worker.saved_pi_stopped_proof_ok(bound, run_id, request_id, platform="posix") is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object journal proof")
+def test_confirm_pi_stopped_journal_without_verified_is_not_proof(tmp_path):
+    from uuid import uuid4
+
+    worker = _pi_stop_worker(tmp_path)
+    run_id, request_id = uuid4().hex, uuid4().hex
+    checkpoint = {
+        "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": request_id,
+        "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+        "ref": "refs/heads/Agent-Orchestrator/task-1", "base": "a" * 40, "head": "a" * 40,
+        "worktree": str(worker.worktrees / "pi-task-1"), "prior_run": None,
+        "lease": {"branch_exists": True, "base": "a" * 40}, "fingerprint": {"marker": "fp"},
+        "process_tree": {"job_name": "orchestrator-pi-missing", "run_id": run_id,
+                          "request_id": request_id},
+    }
+    _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint,
+                         pi_session=PI_STOP_SESSION)
+    proof = asyncio.run(worker.confirm_pi_process_tree_stopped(
+        Path("unused"), run_id=run_id, request_id=request_id))
+    assert proof is None
+
+
+def test_pi_stop_on_resumed_assignment_checkpoints_the_new_attempt(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from backend.app.pi_worker_protocol import valid_stopped_result
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+            "process_tree": _pi_stopped_tree_proof(run_id, prior_request_id),
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint, pi_session=PI_STOP_SESSION)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "run_id": run_id, "request_id": prior_request_id, "verified": "zero-active-processes"})
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="", accept=["stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        stop = _arm_pi_stop(worker, message)
+        started = asyncio.Event()
+
+        async def fake_pi(path_arg, prompt, *, config, on_active_agents, on_subagents=None,
+                          on_root_snapshot=None, containment_id=None, **kwargs):
+            assert kwargs.get("session_id") == PI_STOP_SESSION
+            assert path_arg == path
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                raise
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        calls = {"confirm": []}
+
+        async def confirm(path_arg, *, run_id=None, request_id=None):
+            calls["confirm"].append(request_id)
+            if request_id == prior_request_id:
+                return {"run_id": run_id, "request_id": request_id, "verified": "zero-active-processes"}
+            return {"run_id": run_id, "request_id": request_id, "verified": "zero-active-processes"}
+
+        worker.confirm_pi_process_tree_stopped = confirm
+        task = asyncio.create_task(worker.assign_pi(message))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert not stop.request({**_pi_stop_frame(message), "request_id": prior_request_id})
+        assert stop.request(_pi_stop_frame(message))
+        await asyncio.wait_for(task, timeout=2)
+        results = [call.args[0] for call in worker.send.call_args_list if call.args[0].get("type") == "PI_UNITY_RESULT"]
+        assert len(results) == 1
+        assert results[0]["status"] == "stopped_checkpointed"
+        assert results[0]["request_id"] == message["request_id"]
+        assert results[0]["run_id"] == run_id
+        assert valid_stopped_result(results[0])
+        assert "reason" not in results[0]
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_stopped"
+        assert saved["request_id"] == message["request_id"]
+        assert saved["pi_session"] == PI_STOP_SESSION
+        assert saved["checkpoint"]["request_id"] == message["request_id"]
+        assert calls["confirm"][-1] == message["request_id"]
+        worker.prepare_pi_worktree.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_pi_timeout_resume_does_not_offer_another_timeout_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_timeout", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_timeout", checkpoint=checkpoint, pi_session=PI_STOP_SESSION)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value=True)
+
+        async def fake_pi(*args, **kwargs):
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="",
+                       accept=["timeout_checkpointed", "stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        result = [call.args[0] for call in worker.send.call_args_list if call.args[0].get("type") == "PI_UNITY_RESULT"][-1]
+        assert result["status"] == "failed"
+        assert result["reason"] == "timeout"
+        assert result["status"] != "timeout_checkpointed"
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "failed"
+        assert saved["status"] != "pi_timeout"
+
+    asyncio.run(scenario())
+
+
+def test_pi_stop_resume_timeout_is_checkpointed(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiError
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_stopped", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+            "process_tree": _pi_stopped_tree_proof(run_id, prior_request_id),
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint,
+                             pi_session=PI_STOP_SESSION)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "run_id": run_id, "request_id": prior_request_id,
+            "verified": "zero-active-processes", "job_name": "orchestrator-pi-test",
+        })
+
+        async def fake_pi(*args, **kwargs):
+            assert kwargs.get("session_id") == PI_STOP_SESSION
+            raise PiError("Pi RPC deadline exceeded", reason="timeout")
+
+        monkeypatch.setattr(module, "run_pi", fake_pi)
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan", review_notes="",
+                       accept=["timeout_checkpointed", "stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+        await worker.assign_pi(message)
+        result = [call.args[0] for call in worker.send.call_args_list
+                  if call.args[0].get("type") == "PI_UNITY_RESULT"][-1]
+        assert result["status"] == "timeout_checkpointed"
+        assert result["reason"] == "timeout"
+        assert result["status"] != "failed"
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_timeout"
+        assert saved["pi_session"] == PI_STOP_SESSION
+        assert saved["request_id"] == message["request_id"]
+        worker.prepare_pi_worktree.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_pi_question_resume_stop_persists_session_without_changing_question(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from pi_adapter import PiResult
+
+    async def scenario():
+        worker = _pi_stop_worker(tmp_path)
+        run_id = uuid4().hex
+        prior_request_id = uuid4().hex
+        base = "a" * 40
+        path = worker.worktrees / "pi-task-1"
+        checkpoint = {
+            "phase": "pi_question", "task_id": 1, "run_id": run_id, "request_id": prior_request_id,
+            "branch_name": "Agent-Orchestrator/task-1", "repo": "owner/unity",
+            "ref": "refs/heads/Agent-Orchestrator/task-1", "base": base, "head": base,
+            "worktree": str(path), "prior_run": None,
+            "lease": {"branch_exists": True, "base": base}, "fingerprint": {"marker": "fp"},
+        }
+        _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+        worker.check_pi_checkout = AsyncMock()
+        worker.check_pi_origin = AsyncMock()
+        worker.pi_worktree_snapshot = AsyncMock(return_value={"marker": "fp"})
+        worker.send = AsyncMock()
+        worker.prepare_pi_worktree = AsyncMock()
+        worker.confirm_pi_process_tree_stopped = AsyncMock(return_value={
+            "run_id": run_id, "request_id": None, "verified": "zero-active-processes"})
+        message = dict(type="PI_UNITY_ASSIGN", version=1, task_id=1, run_id=run_id,
+                       request_id=uuid4().hex, branch_name="Agent-Orchestrator/task-1",
+                       approved_plan="plan\n\n# Accepted answers\nQ: Which asset?\nA: Use the cabin.",
+                       review_notes="", accept=["question", "stop_checkpointed"],
+                       prior_run=run_id, prior_request_id=prior_request_id,
+                       guard=dict(repo="owner/unity", base=base, branch_exists=True))
+
+        async def question_pi(path_arg, prompt, *, config, on_active_agents, on_subagents=None,
+                              on_root_snapshot=None, containment_id=None, **kwargs):
+            assert kwargs.get("persist_session") is True
+            assert kwargs.get("session_id") is None
+            assert "previous Pi question checkpoint" in prompt
+            return PiResult("started", '{"questions":["Which asset?"]}', "stop", None, ())
+
+        monkeypatch.setattr(module, "run_pi", question_pi)
+        await worker.assign_pi(message)
+        messages = [call.args[0] for call in worker.send.call_args_list]
+        assert any(item.get("type") == "PI_UNITY_QUESTION" for item in messages)
+        assert not any(item.get("status") == "stopped_checkpointed" for item in messages)
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_question"
+        assert "pi_session" not in saved
+
+        _write_pi_checkpoint(worker, run_id, status="pi_question", checkpoint=checkpoint)
+        worker.send.reset_mock()
+        resume = dict(message, request_id=uuid4().hex)
+        stop = _arm_pi_stop(worker, resume)
+        started = asyncio.Event()
+
+        async def stopped_pi(path_arg, prompt, *, config, on_active_agents, on_subagents=None,
+                             on_root_snapshot=None, containment_id=None, **kwargs):
+            kwargs["on_session"](PI_STOP_SESSION)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                raise
+
+        monkeypatch.setattr(module, "run_pi", stopped_pi)
+        task = asyncio.create_task(worker.assign_pi(resume))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert stop.request(_pi_stop_frame(resume))
+        await asyncio.wait_for(task, timeout=2)
+        results = [call.args[0] for call in worker.send.call_args_list if call.args[0].get("type") == "PI_UNITY_RESULT"]
+        assert len(results) == 1 and results[0]["status"] == "stopped_checkpointed"
+        assert not any(call.args[0].get("type") == "PI_UNITY_QUESTION" for call in worker.send.call_args_list)
+        saved = json.loads((worker.worktrees / ".pi-runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "pi_stopped"
+        assert saved["pi_session"] == PI_STOP_SESSION
+        assert saved["request_id"] == resume["request_id"]
+        worker.prepare_pi_worktree.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_pi_ack_marks_stopped_journal(tmp_path):
+    from uuid import uuid4
+
+    worker = make_worker(tmp_path)
+    run_id = uuid4().hex
+    checkpoint = _write_pi_checkpoint(worker, run_id, status="pi_stopped", pi_session=PI_STOP_SESSION)
+    checkpoint["phase"] = "pi_stopped"
+    _write_pi_checkpoint(worker, run_id, status="pi_stopped", checkpoint=checkpoint, pi_session=PI_STOP_SESSION)
+    journal = worker.worktrees / ".pi-runs" / f"{run_id}.json"
+    worker.acknowledge_pi({"version": 1, "type": "PI_UNITY_ACK", "run_id": run_id,
+                           "request_id": uuid4().hex, "task_id": 1})
+    assert "acked" not in json.loads(journal.read_text(encoding="utf-8"))
+    worker.acknowledge_pi({"version": 1, "type": "PI_UNITY_ACK", "run_id": run_id,
+                           "request_id": checkpoint["request_id"], "task_id": 1})
+    assert json.loads(journal.read_text(encoding="utf-8"))["acked"] is True

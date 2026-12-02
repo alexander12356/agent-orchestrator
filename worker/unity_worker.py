@@ -27,9 +27,11 @@ from backend.app.pi_worker_protocol import (
     ACK as PI_ACK, CLEANED as PI_CLEANED, CLEANUP as PI_CLEANUP, CLEANUP_FAILED as PI_CLEANUP_FAILED,
     MAX_CLEANUP_ERROR_LEN, MAX_QUESTIONS, MAX_QUESTION_LEN, PROGRESS as PI_PROGRESS,
     QUESTION as PI_QUESTION, RESULT as PI_RESULT, ROSTER as PI_ROSTER, SHA as PI_SHA,
+    PI_UNITY_STOP as PI_STOP, STOP_CHECKPOINTED as PI_STOP_CHECKPOINTED,
+    STOPPED_CHECKPOINTED as PI_STOPPED_CHECKPOINTED,
     SUBPROTOCOL as PI_SUBPROTOCOL, TIMEOUT_CHECKPOINTED as PI_TIMEOUT_CHECKPOINTED,
     VERSION as PI_VERSION, correlation, github_repository, valid_assignment, valid_cleanup, valid_id,
-    valid_safe_link,
+    valid_safe_link, valid_stop, valid_stopped_result,
 )
 from pi_adapter import PiConfig, PiError, run_pi, valid_pi_session_id
 from backend.app.progress import progress_prompt
@@ -132,7 +134,7 @@ def pi_question_link(guard, branch_name: str) -> str | None:
 
 
 PI_CAPABILITY_HEADER = "X-Pi-Worker-Capabilities"
-PI_CAPABILITY_TOKENS = "question,progress,timeout_checkpointed,cleanup"
+PI_CAPABILITY_TOKENS = "question,progress,timeout_checkpointed,stop_checkpointed,cleanup"
 PI_SOFT_STOP_GRACE = 30.0
 
 PI_IDS = ("version", "run_id", "request_id", "task_id")
@@ -615,6 +617,46 @@ class PiTimeoutUnavailable(RuntimeError):
     """The prior Pi timeout checkpoint cannot be consumed for this resume."""
 
 
+class PiStopUnavailable(RuntimeError):
+    """The prior operator-stop checkpoint cannot be consumed for this resume."""
+
+
+class PiOperatorStop(Exception):
+    """Operator Stop won the Pi window after the runner finished its own shutdown."""
+
+
+class PiAttemptStop:
+    """One Stop arm for the assignment currently executing on this connection.
+
+    Permission comes from that assignment's ``accept``, not from the connection
+    header. A frame has to match the attempt's full correlation. A repeat does
+    not arm a second stop, and a frame for another attempt (including the same
+    ``run_id`` with an older ``request_id``) is ignored. ``close`` ends the Pi
+    window so a later frame cannot affect Unity, commit or push.
+    """
+
+    def __init__(self, ids: dict[str, Any], accept: Any) -> None:
+        self.ids = dict(ids)
+        tokens = accept if isinstance(accept, (list, tuple, set, frozenset)) else ()
+        self.enabled = PI_STOP_CHECKPOINTED in tokens
+        self.event = asyncio.Event()
+        self.requested = False
+        self.closed = False
+
+    def request(self, message: Any) -> bool:
+        if self.closed or not self.enabled or self.requested or not valid_stop(message):
+            return False
+        got = pi_message_ids(message)
+        if got is None or not pi_ids_equal(self.ids, got):
+            return False
+        self.requested = True
+        self.event.set()
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class PiPathPolicyError(RuntimeError):
     """Fail-closed blocker: the Pi change set needs an operator decision."""
 
@@ -632,6 +674,11 @@ class UnityWorker:
         self.unity_queue = asyncio.Lock()
         self.jobs: dict[int, asyncio.Task[Any]] = {}
         self._pi_containment: dict[tuple[str, str], Any] = {}
+        self._pi_attempt_stop: PiAttemptStop | None = None
+        # Set only after a Stop attempt has ended containment and is emitting
+        # its single terminal. connect_pi waits out that tail instead of
+        # rejecting the next ASSIGN.
+        self._pi_slot_free = False
         self.proc_root = Path("/proc")
 
     async def send(self, message: dict[str, Any]) -> None:
@@ -1476,6 +1523,12 @@ class UnityWorker:
         job_name = proof.get("job_name")
         if not isinstance(job_name, str) or not job_name:
             return None
+        # Timeout journals may still be accepted from a destroyed Job Object
+        # without ``verified``. A stop journal must carry a verified proof bound
+        # to this attempt before a missing job can count as stopped.
+        if isinstance(data, dict) and data.get("status") == "pi_stopped":
+            if not isinstance(request_id, str) or not self.saved_pi_stopped_proof_ok(data, run_id, request_id):
+                return None
         try:
             opened = win32_job.PiJob.open(job_name)
         except OSError as exc:
@@ -1523,6 +1576,13 @@ class UnityWorker:
                 return None
             if request_id is not None and data.get("request_id") != request_id:
                 return None
+            # Older timeout journals may prove the group from ``process`` alone.
+            # A stop resume must also have a consistent ``checkpoint.process_tree``;
+            # the sibling process record is not a substitute.
+            if data.get("status") == "pi_stopped":
+                if not isinstance(request_id, str) or not self.saved_pi_stopped_proof_ok(
+                        data, run_id, request_id):
+                    return None
             process = data.get("process")
             if isinstance(process, dict):
                 ident = {**process, "run_id": data.get("run_id"), "request_id": data.get("request_id")}
@@ -1540,17 +1600,180 @@ class UnityWorker:
                                       allow_kill=allow_kill)
 
     async def build_pi_timeout_checkpoint(self, message: dict[str, Any], path: Path, base: str,
-                                          ref: str) -> dict[str, Any] | None:
-        """Build a resumable timeout checkpoint only after the tree is provably stopped."""
+                                          ref: str, *, phase: str = "pi_timeout") -> dict[str, Any] | None:
+        """Build a resumable runner checkpoint only after the tree is provably stopped.
+
+        ``phase`` is ``pi_timeout`` for the soft/hard deadline and ``pi_stopped`` for
+        an operator Stop. Both require the same proof, checkout, lease and
+        fingerprint; the caller decides which terminal that checkpoint authorizes.
+        """
         proof = await self.confirm_pi_process_tree_stopped(
             path, run_id=message.get("run_id"), request_id=message.get("request_id"))
         if not proof:
             return None
         await self.check_pi_checkout(path, ref, base)
-        checkpoint = await self.build_pi_checkpoint(message, path, base, base, "pi_timeout")
+        checkpoint = await self.build_pi_checkpoint(message, path, base, base, phase)
         if isinstance(proof, dict):
             checkpoint["process_tree"] = proof
         return checkpoint
+
+    def saved_pi_stopped_proof_ok(self, data: Any, run_id: str, request_id: str, *,
+                                  platform: str | None = None) -> bool:
+        """Saved operator-stop proof is verified and bound to this attempt's tree.
+
+        Timeout journals are intentionally not checked here; they keep the older
+        ``confirm_pi_process_tree_stopped`` rules. Windows requires ``verified``
+        and the Job Object name. POSIX requires ``checkpoint.process_tree`` whose
+        identity matches ``process`` when that field was recorded. A process
+        record alone does not prove the stop. ``platform`` defaults to ``os.name``
+        so tests can check the other host without changing process-wide path types.
+        """
+        if not isinstance(data, dict) or not isinstance(run_id, str) or not isinstance(request_id, str):
+            return False
+        checkpoint = data.get("checkpoint")
+        proof = checkpoint.get("process_tree") if isinstance(checkpoint, dict) else None
+        if not isinstance(proof, dict):
+            return False
+        if proof.get("run_id") != run_id or proof.get("request_id") != request_id:
+            return False
+        host = os.name if platform is None else platform
+        if host == "nt":
+            job_name = proof.get("job_name")
+            return (proof.get("verified") == "zero-active-processes"
+                    and isinstance(job_name, str) and bool(job_name))
+        if proof.get("verified") != "zero-live-processes":
+            return False
+        for key in ("pid", "pgid", "sid", "starttime"):
+            if type(proof.get(key)) is not int:
+                return False
+        process = data.get("process")
+        if process is None:
+            return True
+        if not isinstance(process, dict):
+            return False
+        return all(process.get(key) == proof.get(key) for key in ("pid", "pgid", "sid", "starttime"))
+
+    def _enabled_stop(self, ids: dict[str, Any]) -> PiAttemptStop | None:
+        """Return the open Stop arm for this attempt, or None if it cannot fire."""
+        stop = self._pi_attempt_stop
+        if stop is None or not stop.enabled or stop.closed or not pi_ids_equal(stop.ids, ids):
+            return None
+        return stop
+
+    def _record_pi_outcome(self, record: Callable[[dict[str, Any]], None], entry: dict[str, Any],
+                           checkpoint: dict[str, Any] | None, outcome: dict[str, Any]) -> None:
+        try:
+            record({**entry, **outcome, **({"checkpoint": checkpoint} if checkpoint is not None else {})})
+        except OSError:
+            pass
+
+    async def _emit_pi_terminal(self, reply: dict[str, Any], outcome: dict[str, Any],
+                                sent: dict[str, bool]) -> None:
+        """Send at most one terminal RESULT. A failed send is not retried as another status."""
+        if sent["terminal"]:
+            return
+        sent["terminal"] = True
+        try:
+            await self.send({**reply, **outcome})
+        except Exception:
+            return
+
+    async def _settle_operator_stop(self, *, message: dict[str, Any], path: Path, base: str, ref: str,
+                                    reply: dict[str, Any], entry: dict[str, Any],
+                                    run_state: dict[str, Any], session: str | None,
+                                    record: Callable[[dict[str, Any]], None],
+                                    checkpoint: dict[str, Any] | None,
+                                    sent: dict[str, Any]) -> None:
+        """Prove the tree and persist the journal. The caller emits the terminal.
+
+        Proof is taken before any terminal and before containment ends. No proof
+        is always ``uncertain``, even when the session is also missing. Proof
+        without a session is a known non-continuable ``failed``. Proof and a
+        session whose journal write fails stay ``uncertain``. The stashed
+        outcome is sent only after roster cleanup and ``_end_pi_containment``.
+        """
+        try:
+            proof = await self.confirm_pi_process_tree_stopped(
+                path, run_id=message.get("run_id"), request_id=message.get("request_id"))
+            if not proof:
+                outcome = {"status": "uncertain", "error": "Pi Unity stop was not confirmed",
+                           "reason": "unknown"}
+                self._record_pi_outcome(record, entry, checkpoint, outcome)
+                sent["stop_outcome"] = outcome
+                return
+            if valid_pi_session_id(session) is None:
+                outcome = {"status": "failed", "error": "Pi Unity stop has no persisted session",
+                           "reason": "unknown"}
+                self._record_pi_outcome(record, entry, checkpoint, outcome)
+                sent["stop_outcome"] = outcome
+                return
+            await self.check_pi_checkout(path, ref, base)
+            stopped = await self.build_pi_checkpoint(message, path, base, base, "pi_stopped")
+            if isinstance(proof, dict):
+                stopped["process_tree"] = proof
+            payload = {**run_state, "status": "pi_stopped", "checkpoint": stopped, "pi_session": session}
+            try:
+                record(payload)
+            except OSError:
+                sent["stop_outcome"] = {
+                    "status": "uncertain",
+                    "error": "Pi Unity stop checkpoint could not be saved",
+                    "reason": "unknown",
+                }
+                return
+            terminal = {**reply, "status": PI_STOPPED_CHECKPOINTED}
+            if not valid_stopped_result(terminal):
+                sent["stop_outcome"] = {
+                    "status": "uncertain",
+                    "error": "Pi Unity stop checkpoint could not be saved",
+                    "reason": "unknown",
+                }
+                return
+            sent["stop_outcome"] = {"status": PI_STOPPED_CHECKPOINTED}
+        except Exception:
+            outcome = {"status": "failed", "error": "Pi Unity phase failed: pi", "reason": "unknown"}
+            self._record_pi_outcome(record, entry, checkpoint, outcome)
+            sent["stop_outcome"] = outcome
+
+    async def _release_pi_runner(self, publisher: asyncio.Task[Any], ids: dict[str, Any],
+                                 latest: dict[str, Any], run_id: str, request_id: str, *,
+                                 terminal_sent: bool) -> None:
+        """Drop the roster publisher and containment. Roster errors must not mint a second terminal."""
+        publisher.cancel()
+        await asyncio.gather(publisher, return_exceptions=True)
+        try:
+            await self.send({"type": PI_ROSTER, **ids,
+                             "active_agents": [], "subagents": latest["subagents"],
+                             "root": latest["root"]})
+        except Exception:
+            if not terminal_sent:
+                self._end_pi_containment(run_id, request_id)
+                raise
+        self._end_pi_containment(run_id, request_id)
+
+    async def _release_and_emit_stop(self, publisher: asyncio.Task[Any], ids: dict[str, Any],
+                                     latest: dict[str, Any], run_id: str, request_id: str, *,
+                                     sent: dict[str, Any], reply: dict[str, Any],
+                                     attempt_stop: PiAttemptStop | None) -> None:
+        """End containment, then send the one Stop terminal.
+
+        The local slot is marked free before that send so ``connect_pi`` can
+        wait out this job instead of rejecting the next ASSIGN. A roster
+        cleanup error must not raise a second terminal or skip this one.
+        """
+        stop_outcome = sent.get("stop_outcome")
+        await self._release_pi_runner(
+            publisher, ids, latest, run_id, request_id,
+            terminal_sent=bool(sent.get("terminal")) or isinstance(stop_outcome, dict))
+        if attempt_stop is not None:
+            attempt_stop.close()
+        if isinstance(stop_outcome, dict):
+            self._pi_slot_free = True
+            await self._emit_pi_terminal(reply, stop_outcome, sent)
+
+    async def _signal_soft_deadline(self, delay: float, event: asyncio.Event) -> None:
+        await asyncio.sleep(delay)
+        event.set()
 
     def write_pi_journal(self, run_id: str, data: dict[str, Any]) -> None:
         directory = self.worktrees / ".pi-runs"
@@ -1661,19 +1884,82 @@ class UnityWorker:
             contained.close()
 
     async def run_pi_with_soft_deadline(self, path: Path, prompt: str, *,
-                                        containment_id: str | None = None, **kwargs: Any) -> Any:
-        """Run Pi with a constrained stop before its hard ``PiConfig.timeout``.
+                                        containment_id: str | None = None,
+                                        stop: PiAttemptStop | None = None,
+                                        deadline: asyncio.Event | None = None,
+                                        **kwargs: Any) -> Any:
+        """Run Pi until it finishes, the soft deadline fires, or Stop wins.
 
-        ``PiConfig`` is not modified; the shorter outer deadline cancels ``run_pi``
-        first so its own graceful shutdown can finish inside the hard budget.
+        ``PiConfig`` is not modified. The soft deadline and an operator Stop both
+        cancel only the ``run_pi`` task so its own shutdown finishes before this
+        method returns; the assignment task itself is not cancelled. A runner
+        that has already produced a result wins over a Stop or deadline observed
+        in the same turn. ``deadline`` is an optional test injection; production
+        arms the soft deadline itself.
         """
         soft = pi_soft_deadline(self.pi_config.timeout)
+        if stop is None and deadline is None:
+            try:
+                async with asyncio.timeout(soft):
+                    return await run_pi(path, prompt, config=self.pi_config,
+                                        containment_id=containment_id, **kwargs)
+            except asyncio.TimeoutError as exc:
+                raise PiError("Pi Unity stopped before the hard deadline", reason="timeout") from exc
+        return await self._run_pi_until_stop_or_deadline(
+            path, prompt, soft=soft, containment_id=containment_id, stop=stop, deadline=deadline,
+            **kwargs)
+
+    async def _run_pi_until_stop_or_deadline(self, path: Path, prompt: str, *, soft: float,
+                                             containment_id: str | None, stop: PiAttemptStop | None,
+                                             deadline: asyncio.Event | None, **kwargs: Any) -> Any:
+        run_task = asyncio.create_task(run_pi(
+            path, prompt, config=self.pi_config, containment_id=containment_id, **kwargs))
+        deadline_arm = None
+        stop_wait = None
+        deadline_wait = None
         try:
-            async with asyncio.timeout(soft):
-                return await run_pi(path, prompt, config=self.pi_config,
-                                    containment_id=containment_id, **kwargs)
-        except asyncio.TimeoutError as exc:
-            raise PiError("Pi Unity stopped before the hard deadline", reason="timeout") from exc
+            # One scheduling turn so a runner that already finished wins before a
+            # pre-set Stop or deadline cancels it.
+            await asyncio.sleep(0)
+            if run_task.done():
+                return run_task.result()
+            if deadline is None:
+                deadline = asyncio.Event()
+                deadline_arm = asyncio.create_task(self._signal_soft_deadline(soft, deadline))
+            stop_wait = asyncio.create_task(stop.event.wait()) if stop is not None else None
+            deadline_wait = asyncio.create_task(deadline.wait())
+            winner = "deadline"
+            while not run_task.done():
+                if stop is not None and stop.event.is_set():
+                    winner = "stop"
+                    break
+                if deadline.is_set():
+                    winner = "deadline"
+                    break
+                waiters = {run_task, deadline_wait}
+                if stop_wait is not None:
+                    waiters.add(stop_wait)
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if run_task.done():
+                return run_task.result()
+            run_task.cancel()
+            try:
+                return await run_task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            if winner == "stop":
+                raise PiOperatorStop("Pi Unity stopped by operator")
+            raise PiError("Pi Unity stopped before the hard deadline", reason="timeout")
+        finally:
+            for task in (deadline_arm, stop_wait, deadline_wait):
+                if task is not None and not task.done():
+                    task.cancel()
+            if not run_task.done():
+                run_task.cancel()
+            pending = [run_task, *[task for task in (deadline_arm, stop_wait, deadline_wait) if task is not None]]
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def reconcile_pi(self, run_id: str, *, task_id: int | None = None,
                            request_id: str | None = None, expected_status: str = "pi_finished",
@@ -1732,47 +2018,82 @@ class UnityWorker:
         return await self.reconcile_pi(run_id, task_id=task_id, request_id=request_id,
                                        expected_status="pi_question", expected_phase="pi_question")
 
-    async def reconcile_pi_timeout(self, run_id: str, *, task_id: int | None = None,
-                                   request_id: str | None = None) -> dict[str, Any]:
+    async def reconcile_pi_runner_checkpoint(self, run_id: str, *, kind: str,
+                                              task_id: int | None = None,
+                                              request_id: str | None = None) -> dict[str, Any]:
+        """Reconcile a ``pi_timeout`` or ``pi_stopped`` journal without changing old rules."""
+        label = "timeout" if kind == "pi_timeout" else "stop"
         plan = await self.reconcile_pi(run_id, task_id=task_id, request_id=request_id,
-                                       expected_status="pi_timeout", expected_phase="pi_timeout")
+                                       expected_status=kind, expected_phase=kind)
         if not valid_pi_session_id(plan["data"].get("pi_session")):
-            raise RuntimeError("Pi timeout checkpoint has no valid persisted session")
+            raise RuntimeError(f"Pi {label} checkpoint has no valid persisted session")
         return plan
 
-    def consume_pi_timeout(self, run_id: str, *, task_id: int, prior_request_id: str,
-                           resume_request_id: str) -> dict[str, Any]:
-        """Atomically consume the prior timeout checkpoint for a new resume.
+    async def reconcile_pi_timeout(self, run_id: str, *, task_id: int | None = None,
+                                   request_id: str | None = None) -> dict[str, Any]:
+        return await self.reconcile_pi_runner_checkpoint(
+            run_id, kind="pi_timeout", task_id=task_id, request_id=request_id)
 
-        Same single-use rule as ``consume_pi_question``: the prior request
-        identity may be used only once and is tagged with the new attempt before
-        Pi starts, so a duplicate or replayed resume fails closed.
+    async def reconcile_pi_stopped(self, run_id: str, *, task_id: int | None = None,
+                                   request_id: str | None = None) -> dict[str, Any]:
+        return await self.reconcile_pi_runner_checkpoint(
+            run_id, kind="pi_stopped", task_id=task_id, request_id=request_id)
+
+    def consume_pi_runner_checkpoint(self, run_id: str, *, task_id: int, prior_request_id: str,
+                                     resume_request_id: str, kind: str) -> dict[str, Any]:
+        """Atomically consume one runner checkpoint. Timeout and Stop share the rule.
+
+        The prior request identity may be used only once and is tagged with the
+        new attempt before Pi starts. Old timeout journals keep their messages
+        and ``resuming_timeout`` status; Stop uses ``resuming_stopped``.
         """
+        if kind == "pi_timeout":
+            unavailable: type[PiTimeoutUnavailable] | type[PiStopUnavailable] = PiTimeoutUnavailable
+            label, resuming = "timeout", "resuming_timeout"
+        elif kind == "pi_stopped":
+            unavailable = PiStopUnavailable
+            label, resuming = "stop", "resuming_stopped"
+        else:
+            raise PiQuestionUnavailable("Pi resume checkpoint is not available")
         journal = self.worktrees / ".pi-runs" / f"{run_id}.json"
         if not journal.is_file():
-            raise PiTimeoutUnavailable("Pi run journal not found")
+            raise unavailable("Pi run journal not found")
         try:
             data = json.loads(journal.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise PiTimeoutUnavailable("Pi run journal is unreadable") from exc
-        if data.get("status") != "pi_timeout":
-            raise PiTimeoutUnavailable("Pi timeout checkpoint is not available for this resume")
+            raise unavailable("Pi run journal is unreadable") from exc
+        if data.get("status") != kind:
+            raise unavailable(f"Pi {label} checkpoint is not available for this resume")
         if not valid_pi_session_id(data.get("pi_session")):
-            raise PiTimeoutUnavailable("Pi timeout checkpoint has no valid persisted session")
+            raise unavailable(f"Pi {label} checkpoint has no valid persisted session")
         if data.get("run_id") != run_id or data.get("task_id") != task_id:
-            raise PiTimeoutUnavailable("Pi checkpoint identity mismatch")
+            raise unavailable("Pi checkpoint identity mismatch")
         if data.get("request_id") != prior_request_id:
-            raise PiTimeoutUnavailable("Pi checkpoint request identity mismatch")
+            raise unavailable("Pi checkpoint request identity mismatch")
         if resume_request_id == prior_request_id:
-            raise PiTimeoutUnavailable("Pi resume requires a new request identity")
+            raise unavailable("Pi resume requires a new request identity")
         if data.get("resume_request_id") is not None:
-            raise PiTimeoutUnavailable("Pi timeout checkpoint was already consumed")
+            raise unavailable(f"Pi {label} checkpoint was already consumed")
         data["resume_request_id"] = resume_request_id
-        data["status"] = "resuming_timeout"
+        data["status"] = resuming
         temp = journal.with_suffix(".tmp")
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         temp.replace(journal)
         return data
+
+    def consume_pi_timeout(self, run_id: str, *, task_id: int, prior_request_id: str,
+                           resume_request_id: str) -> dict[str, Any]:
+        """Atomically consume the prior timeout checkpoint for a new resume."""
+        return self.consume_pi_runner_checkpoint(
+            run_id, task_id=task_id, prior_request_id=prior_request_id,
+            resume_request_id=resume_request_id, kind="pi_timeout")
+
+    def consume_pi_stopped(self, run_id: str, *, task_id: int, prior_request_id: str,
+                           resume_request_id: str) -> dict[str, Any]:
+        """Atomically consume the prior operator-stop checkpoint for a new resume."""
+        return self.consume_pi_runner_checkpoint(
+            run_id, task_id=task_id, prior_request_id=prior_request_id,
+            resume_request_id=resume_request_id, kind="pi_stopped")
 
     def consume_pi_question(self, run_id: str, *, task_id: int, prior_request_id: str,
                             resume_request_id: str) -> dict[str, Any]:
@@ -1921,6 +2242,7 @@ class UnityWorker:
         failure_reason = "unknown"
         checkpoint: dict[str, Any] | None = None
         session: str | None = None
+        sent = {"terminal": False}
         try:
             await progress("prepare")
             if not self.unity:
@@ -1965,16 +2287,27 @@ class UnityWorker:
 
             containment_id = self._begin_pi_containment(run_id, ids["request_id"])
             publisher = asyncio.create_task(publish_roster())
+            attempt_stop = self._pi_attempt_stop
+            if attempt_stop is not None and not pi_ids_equal(attempt_stop.ids, ids):
+                attempt_stop = None
+            active_stop = attempt_stop if attempt_stop is not None and attempt_stop.enabled and not attempt_stop.closed else None
             try:
                 try:
                     result = await self.run_pi_with_soft_deadline(
-                        path, prompt, containment_id=containment_id,
+                        path, prompt, containment_id=containment_id, stop=active_stop,
                         persist_session=True, new_session=True,
                         on_process_start=on_process_start, on_session=on_session,
                         on_active_agents=on_roster, on_subagents=on_subagents,
                         on_root_snapshot=on_root)
                     if result.root is not None:
                         latest["root"] = asdict(result.root)
+                except PiOperatorStop:
+                    # Shutdown has finished. Prove the tree before containment ends.
+                    await self._settle_operator_stop(
+                        message=message, path=path, base=base, ref=ref, reply=reply, entry=entry,
+                        run_state=run_state, session=session, record=record, checkpoint=checkpoint,
+                        sent=sent)
+                    return
                 except PiError as exc:
                     if exc.reason == "timeout" and "timeout_checkpointed" in accept:
                         if valid_pi_session_id(session) is None:
@@ -1984,20 +2317,16 @@ class UnityWorker:
                         if timeout_checkpoint is not None:
                             record({**run_state, "status": "pi_timeout", "checkpoint": timeout_checkpoint,
                                     "pi_session": session})
+                            sent["terminal"] = True
                             await self.send({**reply, "status": PI_TIMEOUT_CHECKPOINTED,
                                              "error": "Pi Unity phase timed out with a durable checkpoint",
                                              "reason": "timeout"})
                             return
                     raise
             finally:
-                publisher.cancel()
-                await asyncio.gather(publisher, return_exceptions=True)
-                # active_agents is cleared only when the run is actually over;
-                # the final subagent ledger is retained for backend projection.
-                await self.send({"type": PI_ROSTER, **ids,
-                                 "active_agents": [], "subagents": latest["subagents"],
-                                 "root": latest["root"]})
-                self._end_pi_containment(run_id, ids["request_id"])
+                await self._release_and_emit_stop(
+                    publisher, ids, latest, run_id, ids["request_id"],
+                    sent=sent, reply=reply, attempt_stop=attempt_stop)
             if (result.disposition != "started" or result.error or result.stop_reason != "stop"
                     or result.active_agents or not result.text.strip()):
                 failure_reason = pi_failure_reason(result=result)
@@ -2056,6 +2385,9 @@ class UnityWorker:
                        "checkpoint": checkpoint}
         except Exception as exc:
             # Don't expose local Pi/Git diagnostics (which can contain credentials).
+            # A Stop or timeout terminal already left the socket; do not send another.
+            if sent.get("terminal"):
+                return
             if failure_reason == "unknown":
                 failure_reason = pi_failure_reason(exc=exc)
             outcome = {"status": "uncertain" if phase == "push" else "failed",
@@ -2063,6 +2395,8 @@ class UnityWorker:
                        "reason": sanitize_pi_failure_reason(failure_reason)}
             if phase == "push":
                 outcome["sha"] = sha
+        if sent.get("terminal"):
+            return
         try:
             record({**entry, **outcome, **({"checkpoint": checkpoint} if checkpoint is not None else {})})
         except OSError:
@@ -2073,7 +2407,7 @@ class UnityWorker:
         await self.send({**reply, **outcome})
 
     def pi_resume_kind(self, run_id: str) -> str | None:
-        """Return the resumable journal kind (question or timeout), or None."""
+        """Return the resumable journal kind (question, timeout or stop), or None."""
         journal = self.worktrees / ".pi-runs" / f"{run_id}.json"
         if not journal.is_file():
             return None
@@ -2082,10 +2416,10 @@ class UnityWorker:
         except (OSError, ValueError):
             return None
         status = data.get("status")
-        return status if status in ("pi_question", "pi_timeout") else None
+        return status if status in ("pi_question", "pi_timeout", "pi_stopped") else None
 
     async def assign_pi_resume(self, message: dict[str, Any]) -> None:
-        """Continue a checkpointed ``pi_question`` or ``pi_timeout`` run without re-preparing the worktree."""
+        """Continue a checkpointed question, timeout or operator-stop run without a new worktree."""
         ids = correlation(message)
         run_id, task_id = ids["run_id"], ids["task_id"]
         directory = self.worktrees / ".pi-runs"
@@ -2160,13 +2494,18 @@ class UnityWorker:
             elif kind == "pi_timeout":
                 plan = await self.reconcile_pi_timeout(
                     run_id, task_id=task_id, request_id=message["prior_request_id"])
+            elif kind == "pi_stopped":
+                plan = await self.reconcile_pi_stopped(
+                    run_id, task_id=task_id, request_id=message["prior_request_id"])
             else:
                 raise PiQuestionUnavailable("Pi resume checkpoint is not available")
             path, base, ref = plan["path"], plan["base"], plan["ref"]
-            if kind == "pi_timeout":
+            if kind in ("pi_timeout", "pi_stopped"):
                 session = valid_pi_session_id(plan["data"].get("pi_session"))
                 if session is None:
-                    raise PiTimeoutUnavailable("Pi timeout checkpoint has no valid persisted session")
+                    unavailable = PiTimeoutUnavailable if kind == "pi_timeout" else PiStopUnavailable
+                    label = "timeout" if kind == "pi_timeout" else "stop"
+                    raise unavailable(f"Pi {label} checkpoint has no valid persisted session")
                 entry["pi_session"] = session
                 entry["resume_request_id"] = ids["request_id"]
             stored_guard = plan["data"].get("guard") or {}
@@ -2174,19 +2513,30 @@ class UnityWorker:
                           or guard.get("base") != stored_guard.get("base")
                           or guard.get("branch_exists") != stored_guard.get("branch_exists")):
                 raise RuntimeError("Pi resume guard mismatch")
-            if kind == "pi_timeout" and not await self.confirm_pi_process_tree_stopped(
+            # Stop Continue validates the saved proof itself. Timeout journals keep
+            # the older confirm rules so a legacy ``process``-only checkpoint still resumes.
+            if kind == "pi_stopped" and not self.saved_pi_stopped_proof_ok(
+                    plan["data"], run_id, message["prior_request_id"]):
+                raise PiStopUnavailable("Pi stop process tree proof is not valid")
+            if kind in ("pi_timeout", "pi_stopped") and not await self.confirm_pi_process_tree_stopped(
                     path, run_id=run_id, request_id=message["prior_request_id"]):
-                raise PiTimeoutUnavailable("Pi timeout process tree is not confirmed stopped")
+                unavailable = PiTimeoutUnavailable if kind == "pi_timeout" else PiStopUnavailable
+                label = "timeout" if kind == "pi_timeout" else "stop"
+                raise unavailable(f"Pi {label} process tree is not confirmed stopped")
             if kind == "pi_question":
                 self.consume_pi_question(
                     run_id, task_id=task_id, prior_request_id=message["prior_request_id"],
                     resume_request_id=message["request_id"])
-            else:
+            elif kind == "pi_timeout":
                 self.consume_pi_timeout(
                     run_id, task_id=task_id, prior_request_id=message["prior_request_id"],
                     resume_request_id=message["request_id"])
+            else:
+                self.consume_pi_stopped(
+                    run_id, task_id=task_id, prior_request_id=message["prior_request_id"],
+                    resume_request_id=message["request_id"])
             checkpoint = plan["checkpoint"]
-        except (PiQuestionUnavailable, PiTimeoutUnavailable):
+        except (PiQuestionUnavailable, PiTimeoutUnavailable, PiStopUnavailable):
             await self.send({**reply, "status": "uncertain",
                              "error": "Pi resume checkpoint is not available for this resume"})
             return
@@ -2198,6 +2548,7 @@ class UnityWorker:
             return
 
         phase = "pi"
+        sent = {"terminal": False}
         try:
             await progress("pi")
             if kind == "pi_timeout":
@@ -2206,6 +2557,18 @@ class UnityWorker:
                     "previous Pi timeout checkpoint. Do not prepare a new checkout, do not access YouGile, "
                     "export chats or repository data, or read credentials/keys. The previous attempt was "
                     "interrupted by a timeout; this is a continuation of the same session. Finish the "
+                    "interrupted implementation from the current worktree state. If a required product "
+                    'decision is missing, return a blocker as raw JSON {"questions":["..."]}. Never include '
+                    "local paths, diffs, credentials or YouGile content. Do not commit, push, switch branches, "
+                    "or create a PR. Wait for all subagents. Return a short implementation summary.\n\n"
+                    f"Approved plan and accepted answers:\n{message['approved_plan']}\n\nReview notes:\n{message['review_notes']}"
+                )
+            elif kind == "pi_stopped":
+                prompt = (
+                    "Continue this Unity task in the existing worktree from the exact state captured by the "
+                    "previous Pi stop checkpoint. Do not prepare a new checkout, do not access YouGile, "
+                    "export chats or repository data, or read credentials/keys. The previous attempt was "
+                    "stopped by the operator; this is a continuation of the same session. Finish the "
                     "interrupted implementation from the current worktree state. If a required product "
                     'decision is missing, return a blocker as raw JSON {"questions":["..."]}. Never include '
                     "local paths, diffs, credentials or YouGile content. Do not commit, push, switch branches, "
@@ -2225,9 +2588,21 @@ class UnityWorker:
                 )
             containment_id = self._begin_pi_containment(run_id, ids["request_id"])
             publisher = asyncio.create_task(publish_roster())
+            attempt_stop = self._pi_attempt_stop
+            if attempt_stop is not None and not pi_ids_equal(attempt_stop.ids, ids):
+                attempt_stop = None
+            active_stop = attempt_stop if attempt_stop is not None and attempt_stop.enabled and not attempt_stop.closed else None
+            # A repeated timeout after timeout-resume must not offer another timeout
+            # checkpoint. A stop-resume is a new attempt and may checkpoint its first timeout.
+            runner_resume = kind in ("pi_timeout", "pi_stopped")
+            # Question handling stays the same. When this attempt negotiated Stop,
+            # persist a session so an operator stop can checkpoint the current attempt.
+            persist_question_session = kind == "pi_question" and PI_STOP_CHECKPOINTED in accept
+            run_state = {**entry, "status": "pi_running", "checkpoint": checkpoint}
+            if session is not None:
+                run_state["pi_session"] = session
             try:
-                if kind == "pi_timeout":
-                    run_state = {**entry, "status": "pi_running", "checkpoint": checkpoint}
+                if runner_resume or persist_question_session:
                     record(run_state)
 
                     def on_process_start(pid, pgid):
@@ -2240,26 +2615,62 @@ class UnityWorker:
                         run_state["process"] = {key: ident[key] for key in ("pid", "pgid", "sid", "starttime")}
                         record({**run_state})
 
-                    result = await self.run_pi_with_soft_deadline(
-                        path, prompt, containment_id=containment_id,
-                        session_id=session, new_session=True,
-                        on_process_start=on_process_start,
-                        on_active_agents=on_roster, on_subagents=on_subagents,
-                        on_root_snapshot=on_root)
-                else:
-                    result = await self.run_pi_with_soft_deadline(
-                        path, prompt, containment_id=containment_id,
-                        on_active_agents=on_roster, on_subagents=on_subagents,
-                        on_root_snapshot=on_root)
-                if result.root is not None:
-                    latest["root"] = asdict(result.root)
+                    def on_session(session_id):
+                        nonlocal session
+                        session = session_id
+                        run_state["pi_session"] = session_id
+                        record({**run_state})
+
+                try:
+                    if runner_resume:
+                        result = await self.run_pi_with_soft_deadline(
+                            path, prompt, containment_id=containment_id, stop=active_stop,
+                            session_id=session, new_session=True,
+                            on_process_start=on_process_start,
+                            on_active_agents=on_roster, on_subagents=on_subagents,
+                            on_root_snapshot=on_root)
+                    elif persist_question_session:
+                        result = await self.run_pi_with_soft_deadline(
+                            path, prompt, containment_id=containment_id, stop=active_stop,
+                            persist_session=True, new_session=True,
+                            on_process_start=on_process_start, on_session=on_session,
+                            on_active_agents=on_roster, on_subagents=on_subagents,
+                            on_root_snapshot=on_root)
+                    else:
+                        result = await self.run_pi_with_soft_deadline(
+                            path, prompt, containment_id=containment_id,
+                            on_active_agents=on_roster, on_subagents=on_subagents,
+                            on_root_snapshot=on_root)
+                    if result.root is not None:
+                        latest["root"] = asdict(result.root)
+                except PiOperatorStop:
+                    await self._settle_operator_stop(
+                        message=message, path=path, base=base, ref=ref, reply=reply, entry=entry,
+                        run_state=run_state, session=session, record=record, checkpoint=checkpoint,
+                        sent=sent)
+                    return
+                except PiError as exc:
+                    # A stop-resume is a new attempt: its first timeout may still
+                    # checkpoint. Only a resume that itself came from a timeout
+                    # is forbidden from offering another timeout checkpoint.
+                    if (kind == "pi_stopped" and exc.reason == "timeout"
+                            and "timeout_checkpointed" in accept
+                            and valid_pi_session_id(session) is not None):
+                        timeout_checkpoint = await self.build_pi_timeout_checkpoint(
+                            message, path, base, ref)
+                        if timeout_checkpoint is not None:
+                            record({**run_state, "status": "pi_timeout",
+                                    "checkpoint": timeout_checkpoint, "pi_session": session})
+                            sent["terminal"] = True
+                            await self.send({**reply, "status": PI_TIMEOUT_CHECKPOINTED,
+                                             "error": "Pi Unity phase timed out with a durable checkpoint",
+                                             "reason": "timeout"})
+                            return
+                    raise
             finally:
-                publisher.cancel()
-                await asyncio.gather(publisher, return_exceptions=True)
-                await self.send({"type": PI_ROSTER, **ids,
-                                 "active_agents": [], "subagents": latest["subagents"],
-                                 "root": latest["root"]})
-                self._end_pi_containment(run_id, ids["request_id"])
+                await self._release_and_emit_stop(
+                    publisher, ids, latest, run_id, ids["request_id"],
+                    sent=sent, reply=reply, attempt_stop=attempt_stop)
             if (result.disposition != "started" or result.error or result.stop_reason != "stop"
                     or result.active_agents or not result.text.strip()):
                 failure_reason = pi_failure_reason(result=result)
@@ -2317,6 +2728,8 @@ class UnityWorker:
                        "unity": "Unity batchmode completed successfully.",
                        "checkpoint": checkpoint}
         except Exception as exc:
+            if sent.get("terminal"):
+                return
             if failure_reason == "unknown":
                 failure_reason = pi_failure_reason(exc=exc)
             outcome = {"status": "uncertain" if phase == "push" else "failed",
@@ -2324,6 +2737,8 @@ class UnityWorker:
                        "reason": sanitize_pi_failure_reason(failure_reason)}
             if phase == "push":
                 outcome["sha"] = sha
+        if sent.get("terminal"):
+            return
         try:
             record({**entry, **outcome, **({"checkpoint": checkpoint} if checkpoint is not None else {})})
         except OSError:
@@ -2349,7 +2764,7 @@ class UnityWorker:
             return
         try:
             data = json.loads(journal.read_text(encoding="utf-8"))
-            if data.get("status") not in ("pi_question", "pi_timeout"):
+            if data.get("status") not in ("pi_question", "pi_timeout", "pi_stopped"):
                 return
             if not pi_ids_equal(data, ids):
                 return
@@ -2371,11 +2786,22 @@ class UnityWorker:
             self.websocket = websocket
             job = None
             active_ids = None
+            self._pi_attempt_stop = None
+            self._pi_slot_free = False
             try:
                 async for raw in websocket:
                     message = json.loads(raw)
+                    if not isinstance(message, dict):
+                        continue
                     if message.get("type") == PI_ACK:
                         self.acknowledge_pi(message)
+                        continue
+                    if message.get("type") == PI_STOP:
+                        # Ignore frames that are not for the open attempt. A repeat
+                        # or a stale request_id must not arm another stop.
+                        stop = self._pi_attempt_stop
+                        if stop is not None:
+                            stop.request(message)
                         continue
                     if message.get("type") == PI_CLEANUP:
                         if not valid_cleanup(message):
@@ -2396,17 +2822,31 @@ class UnityWorker:
                     if not valid_assignment(message):
                         continue
                     ids = correlation(message)
-                    if job is not None:
-                        if not job.done():
-                            if ids != active_ids:
-                                await self.send({"type": PI_RESULT, **ids, "status": "uncertain",
-                                                 "error": "Pi Unity Worker already has an active assignment"})
+                    if job is not None and not job.done():
+                        # Stop has already freed the local slot and is only emitting
+                        # its terminal. Wait for that tail; rejecting here races the
+                        # backend, which may ASSIGN as soon as it accepts the terminal.
+                        if self._pi_slot_free and ids != active_ids:
+                            await asyncio.gather(job, return_exceptions=True)
+                        elif ids != active_ids:
+                            await self.send({"type": PI_RESULT, **ids, "status": "uncertain",
+                                             "error": "Pi Unity Worker already has an active assignment"})
                             continue
+                        else:
+                            continue
+                    if job is not None:
                         await asyncio.gather(job, return_exceptions=True)
+                    self._pi_slot_free = False
                     active_ids = ids
+                    if self._pi_attempt_stop is not None:
+                        self._pi_attempt_stop.close()
+                    self._pi_attempt_stop = PiAttemptStop(ids, message.get("accept"))
                     job = asyncio.create_task(self.assign_pi(message))
             finally:
                 self.websocket = None
+                if self._pi_attempt_stop is not None:
+                    self._pi_attempt_stop.close()
+                    self._pi_attempt_stop = None
                 if job is not None:
                     job.cancel()
                     await asyncio.gather(job, return_exceptions=True)

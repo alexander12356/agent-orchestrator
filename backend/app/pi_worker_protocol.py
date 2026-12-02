@@ -10,7 +10,10 @@ RESULT = "PI_UNITY_RESULT"
 ROSTER = "PI_UNITY_ROSTER"
 QUESTION = "PI_UNITY_QUESTION"
 PROGRESS = "PI_UNITY_PROGRESS"
+PI_UNITY_STOP = "PI_UNITY_STOP"
 TIMEOUT_CHECKPOINTED = "timeout_checkpointed"
+STOP_CHECKPOINTED = "stop_checkpointed"
+STOPPED_CHECKPOINTED = "stopped_checkpointed"
 ACK = "PI_UNITY_ACK"
 CLEANUP = "CLEANUP_WORKTREE"
 CLEANED = "WORKTREE_CLEANED"
@@ -22,7 +25,7 @@ TASK_BRANCH = re.compile(r"(?:Agent-Orchestrator/(?:[A-Za-z0-9]+-\d+|task-\d+)|f
 # Additive v2 worker capabilities. The Worker advertises the ones it implements
 # via ``X-Pi-Worker-Capabilities``; the server only sends/accepts the matching
 # message types and never enables them for legacy v1 Workers.
-CAPABILITIES = frozenset({"question", "progress", TIMEOUT_CHECKPOINTED, "cleanup"})
+CAPABILITIES = frozenset({"question", "progress", TIMEOUT_CHECKPOINTED, STOP_CHECKPOINTED, "cleanup"})
 # ``cleanup`` is a server-to-worker request capability, not an assignment
 # capability; assignments must never advertise or require it.
 ASSIGN_CAPABILITIES = CAPABILITIES - {"cleanup"}
@@ -108,6 +111,32 @@ def valid_cleanup(message):
              or (isinstance(message["worktree_path"], str) and bool(message["worktree_path"].strip())))
         and ("head_sha" not in message or message.get("head_sha") is None
              or (isinstance(message["head_sha"], str) and SHA.fullmatch(message["head_sha"])))
+    )
+
+
+def valid_stop(message):
+    """One server-to-worker stop for the attempt identified by the ASSIGN envelope."""
+    return (
+        isinstance(message, dict) and message.get("type") == PI_UNITY_STOP
+        and type(message.get("version")) is int and message["version"] == VERSION
+        and valid_id(message.get("run_id")) and valid_id(message.get("request_id"))
+        and type(message.get("task_id")) is int and message["task_id"] > 0
+    )
+
+
+# A stopped terminal is exactly the standard correlation plus type and status.
+# Session, proof, local paths, diagnostics and any reason — including null — stay
+# out of this result. An allowlist, not a denylist: unknown fields are rejected.
+_STOPPED_FIELDS = frozenset({"version", "run_id", "request_id", "task_id", "type", "status"})
+
+
+def valid_stopped_result(message):
+    return (
+        isinstance(message, dict) and set(message) == _STOPPED_FIELDS
+        and message.get("type") == RESULT and message.get("status") == STOPPED_CHECKPOINTED
+        and type(message.get("version")) is int and message["version"] == VERSION
+        and valid_id(message.get("run_id")) and valid_id(message.get("request_id"))
+        and type(message.get("task_id")) is int and message["task_id"] > 0
     )
 
 

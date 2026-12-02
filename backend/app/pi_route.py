@@ -16,8 +16,14 @@ from uuid import uuid4
 from .config import settings
 from .database import connect, dumps, now, transaction
 from .dispatcher import dispatcher
-from .pi_worker_protocol import CLEANED, CLEANUP_FAILED, MAX_CLEANUP_ERROR_LEN, QUESTION, SHA, TIMEOUT_CHECKPOINTED, github_repository, valid_id
-from .pi_worker_transport import WORKER_FAILURE_REASONS, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
+from .pi_worker_protocol import (
+    CLEANED, CLEANUP_FAILED, MAX_CLEANUP_ERROR_LEN, QUESTION, SHA, STOP_CHECKPOINTED, STOPPED_CHECKPOINTED,
+    TIMEOUT_CHECKPOINTED, github_repository, valid_id,
+)
+from .pi_worker_transport import (
+    DURABLE_SAVED, DURABLE_STALE, STOP_ALREADY_COMPLETED, STOP_SENT, STOP_UNCERTAIN, WORKER_FAILURE_REASONS,
+    PiWorkerStaleTerminal, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport,
+)
 from .repo import _git
 from .tracker import BOT_PREFIXES, fetch_chat_message, find_reply, publish_questions
 
@@ -122,6 +128,98 @@ def normalized_question(value) -> str:
 
 def worker_failure_reason(value) -> str:
     return value if isinstance(value, str) and value in WORKER_FAILURE_REASONS else "unknown"
+
+
+STOP_REQUESTED_REASON = "Остановка запрошена"
+STOP_UNCONFIRMED_REASON = "Остановка не подтверждена: отправка STOP не удалась"
+STOP_NO_CAPABILITY_REASON = "Остановка недоступна: воркер без capability"
+STOP_NO_ATTEMPT_REASON = "Остановка недоступна: нет активной попытки"
+STOP_NOT_ASSIGNED_REASON = "Остановка недоступна: назначение ещё не подтверждено"
+STOP_COMPLETED_REASON = "Остановка недоступна: назначение уже завершено"
+STOP_ALREADY_DONE_DETAIL = "Назначение уже завершено, обновите"
+STOP_PROTECTED_CLEANUP = "Worktree подтверждённой остановки защищён для Continue"
+STOP_RESTART_REASON = "Use Continue to resume the stopped stage"
+STOP_UNCONFIRMED_HOLD = "Stop requested but not confirmed; reconcile the Unity journal/remote"
+UNCERTAIN_HOLD = "Unity assignment outcome uncertain; verify Worker journal and remote"
+
+
+def worker_checkpoint_kind(state) -> str | None:
+    """Resume kind of a confirmed worker checkpoint.
+
+    New rows store ``worker_checkpoint_kind``. A legacy
+    ``worker_timeout_checkpointed`` flag is still a timeout checkpoint.
+    """
+    kind = state.get("worker_checkpoint_kind")
+    if kind in ("stop", "timeout"):
+        return kind
+    if state.get("worker_timeout_checkpointed") is True:
+        return "timeout"
+    return None
+
+
+def checkpoint_resume_kind(phase, state) -> str | None:
+    kind = worker_checkpoint_kind(state)
+    prior = state.get("held_from")
+    if phase == "stopped" and prior == "submitted_stopped" and kind == "stop":
+        return "stop"
+    if phase == "operator" and prior == "submitted_timeout" and kind == "timeout":
+        return "timeout"
+    return None
+
+
+def queued_checkpoint_resume(state) -> str | None:
+    """Resume kind already committed to dispatch, or None for a fresh assignment."""
+    if state.get("worker_stop_resume"):
+        return "stop"
+    if state.get("worker_timeout_resume"):
+        return "timeout"
+    return None
+
+
+def checkpoint_resume_capability(kind: str) -> str:
+    return STOP_CHECKPOINTED if kind == "stop" else TIMEOUT_CHECKPOINTED
+
+
+def submitted_pending_reason(phase, state) -> str | None:
+    if phase != "submitted" or not state.get("stop_requested"):
+        return None
+    if state.get("stop_uncertain"):
+        return STOP_UNCONFIRMED_REASON
+    return STOP_REQUESTED_REASON
+
+
+def submitted_stop_block(state) -> str | None:
+    """Why Stop cannot be sent for this submitted attempt, or None when it can."""
+    pending = pi_worker_transport.pending
+    run_id = state.get("run_id")
+    request_id = state.get("request_id")
+    if (pending is None or pending.ids.get("run_id") != run_id
+            or pending.ids.get("request_id") != request_id):
+        return STOP_NO_ATTEMPT_REASON
+    if STOP_CHECKPOINTED not in pending.accept:
+        return STOP_NO_CAPABILITY_REASON
+    if pending.message is not None:
+        return STOP_COMPLETED_REASON
+    if not pending.assigned or pending.socket is not pi_worker_transport.socket:
+        return STOP_NOT_ASSIGNED_REASON
+    return None
+
+
+def confirmed_submitted_stop(state) -> bool:
+    return state.get("held_from") == "submitted_stopped" and worker_checkpoint_kind(state) == "stop"
+
+
+def clear_stop_pending(state) -> None:
+    state.pop("stop_requested", None)
+    state.pop("stop_uncertain", None)
+    state.pop("stop_reason", None)
+
+
+def clear_checkpoint_markers(state) -> None:
+    state.pop("worker_checkpoint_kind", None)
+    state.pop("worker_timeout_checkpointed", None)
+    state.pop("worker_timeout_resume", None)
+    state.pop("worker_stop_resume", None)
 
 
 def pi_worker_transport_timeout() -> float:
@@ -311,7 +409,8 @@ class PiWorkflow:
                     checkpoint=self.checkpoint(row["phase"], state) if version >= 2 else None,
                     controls=self.controls(task_id, row["phase"], state, cleanup_pending=cleanup_pending,
                                            merged_to_main=merged_to_main) if version >= 2 else None,
-                    stopping=bool(state.get("stop_requested")) if version >= 2 else None,
+                    stopping=(bool(state.get("stop_requested")) and not state.get("stop_uncertain"))
+                    if version >= 2 else None,
                     worktree_cleaned=bool(state.get("worktree_cleaned")),
                     cleanup_pending=cleanup_pending,
                     cleanup_error=state.get("cleanup_error"))
@@ -322,7 +421,8 @@ class PiWorkflow:
                        sha=state.get("sha"), approved_plan=state.get("approved_plan"),
                        plan=state.get("plan"), review_notes=state.get("review_notes"),
                        question_id=state.get("question_id"), answers=len(state.get("answers", [])),
-                       control_version=state.get("control_version", 0))
+                       control_version=state.get("control_version", 0),
+                       stop_requested=bool(state.get("stop_requested")))
         return hashlib.sha256(dumps(payload).encode()).hexdigest()
 
     def controls(self, task_id, phase, state, *, cleanup_pending=False, merged_to_main=False):
@@ -335,6 +435,9 @@ class PiWorkflow:
 
     @staticmethod
     def _stop_capability(phase, state):
+        pending_reason = submitted_pending_reason(phase, state)
+        if pending_reason:
+            return dict(enabled=False, kind=None, reason=pending_reason)
         if phase == "stopping" or state.get("stop_requested"):
             return dict(enabled=False, kind="deferred", reason="Stop already requested; waiting for a safe boundary")
         if phase == "plan":
@@ -342,7 +445,10 @@ class PiWorkflow:
         if phase == "dispatch":
             return dict(enabled=True, kind="immediate", reason=None)
         if phase == "submitted":
-            return dict(enabled=False, kind=None, reason="Unity Worker cancel is unavailable; wait for the assignment to settle")
+            reason = submitted_stop_block(state)
+            if reason:
+                return dict(enabled=False, kind=None, reason=reason)
+            return dict(enabled=True, kind="immediate", reason=None)
         if phase == "pr":
             return dict(enabled=False, kind=None, reason="PR publication is in progress and cannot be stopped safely")
         return dict(enabled=False, kind=None, reason="Stop is not available for this phase")
@@ -350,6 +456,9 @@ class PiWorkflow:
     @staticmethod
     def _continue_capability(phase, state, *, cleanup_pending=False):
         prior = state.get("held_from")
+        pending_reason = submitted_pending_reason(phase, state)
+        if pending_reason:
+            return dict(enabled=False, kind=None, reason=pending_reason)
         if cleanup_pending:
             return dict(enabled=False, kind=None, reason="Очистка worktree в очереди")
         if state.get("worktree_cleaned"):
@@ -358,8 +467,12 @@ class PiWorkflow:
             return dict(enabled=True, kind="resume", reason=None)
         if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
             return dict(enabled=True, kind="resume", reason=None)
-        if phase == "operator" and prior == "submitted_timeout" and state.get("worker_timeout_checkpointed"):
-            return dict(enabled=True, kind="worker_timeout_resume", reason=None)
+        resume = checkpoint_resume_kind(phase, state)
+        if resume:
+            kind = "worker_stop_resume" if resume == "stop" else "worker_timeout_resume"
+            if pi_worker_transport.active(state.get("run_id")):
+                return dict(enabled=False, kind=kind, reason="Worker operation has not settled")
+            return dict(enabled=True, kind=kind, reason=None)
         if phase == "operator" and prior == "submitted":
             return dict(enabled=False, kind=None, reason="Reconcile the Unity outcome via the operator resume flow")
         if phase == "operator" and prior == "submitted_question":
@@ -375,8 +488,13 @@ class PiWorkflow:
     @staticmethod
     def _restart_capability(task_id, phase, state, *, cleanup_pending=False):
         prior = state.get("held_from")
+        pending_reason = submitted_pending_reason(phase, state)
+        if pending_reason:
+            return dict(enabled=False, kind=None, reason=pending_reason)
         if cleanup_pending:
             return dict(enabled=False, kind=None, reason="Очистка worktree в очереди")
+        if phase == "stopped" and prior == "submitted_stopped":
+            return dict(enabled=False, kind=None, reason=STOP_RESTART_REASON)
         if phase in ("operator", "stopped") and prior in {"plan", "plan_review", "dispatch"} and not state.get("sha"):
             return dict(enabled=True, kind="replan", reason=None)
         if phase == "operator" and prior == "submitted":
@@ -401,6 +519,8 @@ class PiWorkflow:
                         reason="Pi Worker офлайн или не поддерживает cleanup")
         if phase not in ("stopped", "done", "operator"):
             return dict(enabled=False, kind=None, reason="Очистка недоступна для этой фазы")
+        if phase == "stopped" and (state.get("held_from") == "submitted_stopped" or worker_checkpoint_kind(state) == "stop"):
+            return dict(enabled=False, kind=None, reason=STOP_PROTECTED_CLEANUP)
         if task_id in self.jobs:
             return dict(enabled=False, kind=None, reason="Pi task is still active")
         if pi_worker_transport.active(run_id):
@@ -645,8 +765,8 @@ class PiWorkflow:
                     and isinstance(state.get("pi_session"), dict)):
                 await self.resume(task_id)
                 return dict(action=action, status="resumed")
-            if phase == "operator" and prior == "submitted_timeout" and state.get("worker_timeout_checkpointed"):
-                await self.continue_timeout(task_id)
+            if checkpoint_resume_kind(phase, state):
+                await self.continue_checkpoint(task_id)
                 return dict(action=action, status="resumed")
             if phase == "stopped" and prior == "dispatch" and not state.get("sha"):
                 with transaction() as conn:
@@ -681,6 +801,8 @@ class PiWorkflow:
         raise ValueError("Restart is not available for this checkpoint")
 
     async def _control_stop(self, task_id, phase, state, original):
+        if phase == "submitted":
+            return await self._control_stop_submitted(task_id, phase, state, original)
         if phase not in ("plan", "dispatch"):
             raise ValueError("Stop is not available for this phase")
         if state.get("stop_requested"):
@@ -713,6 +835,104 @@ class PiWorkflow:
         self.stops[task_id] = reason
         return dict(action="stop", status="deferred")
 
+    async def _control_stop_submitted(self, task_id, phase, state, original):
+        """Request Stop for the current submitted attempt without cancelling the job.
+
+        The pending flag is durable before the frame is sent. A repeat with that
+        pending checkpoint does not send again. An unconfirmed send, including
+        cancellation of this task during the send, does not promise Continue and
+        does not release the slot or reservation.
+        """
+        if state.get("stop_uncertain"):
+            raise ValueError(STOP_UNCONFIRMED_REASON)
+        if state.get("stop_requested"):
+            return dict(action="stop", status="stop_requested")
+        blocked = submitted_stop_block(state)
+        if blocked:
+            raise ValueError(blocked)
+        run_id = state["run_id"]
+        request_id = state["request_id"]
+        with transaction() as conn:
+            current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not current or current["phase"] != phase or current["state"] != original:
+                raise ValueError("Checkpoint changed; refresh and try again")
+            fresh = json.loads(current["state"])
+            blocked = submitted_stop_block(fresh)
+            if blocked:
+                raise ValueError(blocked)
+            if fresh.get("run_id") != run_id or fresh.get("request_id") != request_id:
+                raise ValueError("Checkpoint changed; refresh and try again")
+            fresh["stop_requested"] = True
+            fresh.pop("stop_uncertain", None)
+            fresh.pop("stop_reason", None)
+            self._save(conn, task_id, "submitted", fresh, reason=STOP_REQUESTED_REASON)
+        try:
+            outcome = await pi_worker_transport.stop(run_id, request_id)
+        except asyncio.CancelledError:
+            # The client dropped the HTTP task while STOP was in flight. The
+            # frame is not a confirmed delivery, so do not leave a bare
+            # stop_requested that promises Continue. The reservation stays.
+            self._mark_stop_uncertain(task_id, run_id, request_id)
+            raise
+        if outcome == STOP_SENT:
+            return dict(action="stop", status="stop_requested")
+        if outcome == STOP_ALREADY_COMPLETED:
+            # A confirmed stop terminal still needs the pending flag so durable()
+            # can record it. Any other already-accepted terminal owns the outcome.
+            if self._pending_terminal_status(run_id, request_id) != STOPPED_CHECKPOINTED:
+                self._clear_stop_pending_if_current(task_id, run_id, request_id)
+            raise ValueError(STOP_ALREADY_DONE_DETAIL)
+        self._mark_stop_uncertain(task_id, run_id, request_id)
+        raise ValueError(STOP_UNCONFIRMED_REASON)
+
+    @staticmethod
+    def _pending_terminal_status(run_id, request_id):
+        pending = pi_worker_transport.pending
+        if (pending is None or pending.ids.get("run_id") != run_id
+                or pending.ids.get("request_id") != request_id):
+            return None
+        message = pending.message
+        if not isinstance(message, dict):
+            return None
+        return message.get("status")
+
+    def _clear_stop_pending_if_current(self, task_id, run_id, request_id):
+        with transaction() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                return
+            current = json.loads(row["state"])
+            if current.get("run_id") != run_id or current.get("request_id") != request_id:
+                return
+            if not current.get("stop_requested") and not current.get("stop_uncertain"):
+                return
+            clear_stop_pending(current)
+            if row["phase"] == "submitted":
+                self._save(conn, task_id, "submitted", current)
+                return
+            if route_version(current) >= 2:
+                current["control_version"] = current.get("control_version", 0) + 1
+            conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (dumps(current), task_id))
+
+    def _mark_stop_uncertain(self, task_id, run_id, request_id):
+        """Record an unconfirmed send without promising that the attempt stopped.
+
+        ``stop_requested`` stays set so a later valid terminal can still confirm.
+        The projection treats ``stop_uncertain`` as not stopping.
+        """
+        with transaction() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None or row["phase"] != "submitted":
+                return
+            current = json.loads(row["state"])
+            if current.get("run_id") != run_id or current.get("request_id") != request_id:
+                return
+            if current.get("stop_uncertain") and current.get("stop_requested"):
+                return
+            current["stop_requested"] = True
+            current["stop_uncertain"] = True
+            self._save(conn, task_id, "submitted", current, reason=STOP_UNCONFIRMED_REASON)
+
     async def _control_cleanup(self, task_id, phase, state, original):
         with transaction() as conn:
             current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -724,6 +944,9 @@ class PiWorkflow:
             fresh = json.loads(current["state"])
             if phase not in ("stopped", "done", "operator"):
                 raise ValueError("Cleanup is not available for this phase")
+            if phase == "stopped" and (fresh.get("held_from") == "submitted_stopped"
+                                        or worker_checkpoint_kind(fresh) == "stop"):
+                raise ValueError(STOP_PROTECTED_CLEANUP)
             if task_id in self.jobs:
                 raise ValueError("Pi task is still active")
             if pi_worker_transport.active(fresh.get("run_id")):
@@ -756,9 +979,14 @@ class PiWorkflow:
         with transaction() as conn:
             for row in conn.execute("SELECT * FROM pi_tasks WHERE phase='submitted'").fetchall():
                 state = json.loads(row["state"])
+                pending_stop = bool(state.get("stop_requested"))
                 state["held_from"] = row["phase"]
-                self._save(conn, row["task_id"], "operator", state,
-                           reason="Interrupted side effect; reconcile the Unity journal/remote")
+                # A restart is not proof the worker stopped. Drop the pending
+                # promise so stopping does not stick, but keep the reservation.
+                clear_stop_pending(state)
+                reason = STOP_UNCONFIRMED_HOLD if pending_stop else (
+                    "Interrupted side effect; reconcile the Unity journal/remote")
+                self._save(conn, row["task_id"], "operator", state, reason=reason)
             for row in conn.execute("SELECT * FROM pi_tasks WHERE phase='publishing_question'").fetchall():
                 state = json.loads(row["state"])
                 if route_version(state) >= 2 and not state.get("publish_started"):
@@ -778,9 +1006,9 @@ class PiWorkflow:
             task_id, phase = row["task_id"], row["phase"]
             if task_id in self.jobs or phase not in RUNNABLE:
                 continue
-            if phase == "dispatch" and (not pi_worker_transport.guarded or pi_worker_transport.pending):
-                continue
             state = json.loads(row["state"])
+            if phase == "dispatch" and not self._dispatch_ready(task_id, state):
+                continue
             if state.get("stop_requested"):
                 with transaction() as conn:
                     current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -855,7 +1083,7 @@ class PiWorkflow:
                 phase, state = row["phase"], json.loads(row["state"])
                 if phase not in RUNNABLE:
                     return
-                if phase == "dispatch" and (not pi_worker_transport.guarded or pi_worker_transport.pending):
+                if phase == "dispatch" and not self._dispatch_ready(task_id, state):
                     return
                 await self.step(row, state)
                 if phase == "dispatch":  # release Pi before the independent review
@@ -1280,6 +1508,31 @@ class PiWorkflow:
         return ([normalized_question(question) for question in answered]
                 == [normalized_question(sanitize_question(question)) for question in asked])
 
+    def _dispatch_ready(self, task_id, state) -> bool:
+        """Whether this dispatch row may be handed to the connected Worker now.
+
+        A fresh assignment still needs only a guarded idle socket. A checkpoint
+        resume also needs that worker's negotiated capability and a slot that is
+        not held by another task's durable reservation. Otherwise the row stays
+        in dispatch with its prior ids.
+        """
+        if not pi_worker_transport.guarded or pi_worker_transport.pending is not None:
+            return False
+        kind = queued_checkpoint_resume(state)
+        if kind is None:
+            return True
+        return self._checkpoint_resume_ready(task_id, kind)
+
+    def _checkpoint_resume_ready(self, task_id, kind) -> bool:
+        required = checkpoint_resume_capability(kind)
+        transport = pi_worker_transport
+        if (transport.socket is None or not transport.guarded or transport.pending is not None
+                or required not in transport.capabilities):
+            return False
+        with connect() as conn:
+            others = conn.execute("SELECT state FROM pi_tasks WHERE task_id != ?", (task_id,)).fetchall()
+        return not any(json.loads(row["state"]).get("durable_reserve") for row in others)
+
     def reserve_worker(self, task_id, message):
         """Atomically persist the durable Worker reservation before dispatch.
 
@@ -1298,6 +1551,9 @@ class PiWorkflow:
             if not row or row["phase"] != "submitted":
                 raise PiWorkerUncertain(f"Run {run_id} is not in a dispatchable state")
             state = json.loads(row["state"])
+            if state.get("stop_requested"):
+                raise PiWorkerUncertain(
+                    f"Run {run_id} has an unconfirmed stop; reconcile before dispatching")
             if prior_run is None:
                 if state.get("run_id") != run_id:
                     raise PiWorkerUncertain(f"Run {run_id} does not match the task reservation")
@@ -1342,6 +1598,127 @@ class PiWorkflow:
         state["bundle_revision"] = state.get("bundle_revision", 0) + 1
         self.save(task_id, "dispatch", state)
 
+    def _apply_worker_terminal(self, conn, task_id, state, message, ids, resume_kind):
+        """Persist one settled terminal for the attempt already checked by the caller.
+
+        Returns an operator notification reason, or None when this outcome must
+        not notify. Stop confirmation is not a timeout and does not keep the
+        exclusive reservation; the prior run/request binding stays in the row.
+        """
+        status = message.get("status")
+        stop_pending = bool(state.get("stop_requested"))
+        clear_stop_pending(state)
+        self.record_worker_subagents(state, ids["run_id"])
+        self.record_worker_root(state, ids["run_id"])
+        if status == "question":
+            questions = [nonempty(question, 2000) for question in message["questions"]]
+            state["worker_questions"] = questions
+            link = message.get("link")
+            if isinstance(link, str) and link.strip():
+                state["worker_question_link"] = link.strip()
+            else:
+                state.pop("worker_question_link", None)
+            state["held_from"] = "submitted_question"
+            self.bind_question_checkpoint(state)
+            state.pop("durable_reserve", None)
+            clear_checkpoint_markers(state)
+            state["publish_started"] = False
+            self._save(conn, task_id, "publishing_question", state, reason="Unity Pi asked a blocking question")
+            return None
+        if status == "completed":
+            state.pop("durable_reserve", None)
+            clear_checkpoint_markers(state)
+            checkpoint = message.get("checkpoint")
+            if isinstance(checkpoint, dict) and isinstance(checkpoint.get("worktree"), str) and checkpoint["worktree"].strip():
+                conn.execute(
+                    "UPDATE tasks SET worktree_path=? WHERE id=? AND worktree_path IS NULL",
+                    (checkpoint["worktree"], task_id),
+                )
+            state.update(sha=message["sha"], worker_result=message, approved_sha=message["sha"])
+            self._save(conn, task_id, "pr", state)
+            return None
+        if status == STOPPED_CHECKPOINTED and stop_pending:
+            state.pop("durable_reserve", None)
+            clear_checkpoint_markers(state)
+            state.pop("worker_failure_reason", None)
+            state["held_from"] = "submitted_stopped"
+            state["worker_checkpoint_kind"] = "stop"
+            self._save(conn, task_id, "stopped", state, reason="operator_stop")
+            return "operator_stop"
+        state["held_from"] = "submitted"
+        if status == "uncertain" or (status == STOPPED_CHECKPOINTED and not stop_pending):
+            clear_checkpoint_markers(state)
+            self._save(conn, task_id, "operator", state, reason=UNCERTAIN_HOLD)
+            return UNCERTAIN_HOLD
+        if status == TIMEOUT_CHECKPOINTED:
+            reason = worker_failure_reason(message.get("reason"))
+            state["worker_failure_reason"] = reason
+            if resume_kind == "timeout":
+                # One explicit continuation only: a timeout inside the resumed
+                # attempt is an ordinary failure, never another resumable slot.
+                state.pop("durable_reserve", None)
+                clear_checkpoint_markers(state)
+                self._save(conn, task_id, "operator", state,
+                           reason="Unity Pi timed out again during the resumed attempt; operator reconciliation required")
+            else:
+                clear_checkpoint_markers(state)
+                state["worker_checkpoint_kind"] = "timeout"
+                state["held_from"] = "submitted_timeout"
+                # Keep the durable reservation bound to the prior request so the
+                # timeout checkpoint can be consumed exactly once. A confirmed
+                # Stop does not use this reservation.
+                self._save(conn, task_id, "operator", state,
+                           reason="Unity Pi timed out with a confirmed checkpoint; Continue resumes it once")
+            return None
+        reason = worker_failure_reason(message.get("reason"))
+        state["worker_failure_reason"] = reason
+        state.pop("durable_reserve", None)
+        clear_checkpoint_markers(state)
+        self._save(conn, task_id, "operator", state, reason=f"Unity failed ({reason}); reconcile before retrying")
+        return None
+
+    def _requeue_unsent(self, task_id, run_id, resume_kind):
+        """Put an assignment that never left the server back in dispatch."""
+        with transaction() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None or row["phase"] != "submitted":
+                return
+            current = json.loads(row["state"])
+            if current.get("run_id") != run_id:
+                return
+            current.pop("held_from", None)
+            clear_stop_pending(current)
+            if resume_kind == "timeout":
+                current["worker_timeout_resume"] = True
+            elif resume_kind == "stop":
+                current["worker_stop_resume"] = True
+            else:
+                current.pop("request_id", None)
+                current.pop("durable_reserve", None)
+            self._save(conn, task_id, "dispatch", current)
+
+    def _hold_uncertain_attempt(self, task_id, run_id):
+        """Hold an attempt whose outcome is unknown without dropping its reservation."""
+        notify = None
+        with transaction() as conn:
+            row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None or row["phase"] != "submitted":
+                return
+            current = json.loads(row["state"])
+            if current.get("run_id") != run_id:
+                return
+            pending_stop = bool(current.get("stop_requested"))
+            current["held_from"] = "submitted"
+            clear_stop_pending(current)
+            self.record_worker_subagents(current, run_id)
+            self.record_worker_root(current, run_id)
+            reason = STOP_UNCONFIRMED_HOLD if pending_stop else UNCERTAIN_HOLD
+            self._save(conn, task_id, "operator", current, reason=reason)
+            if route_version(current) >= 2:
+                notify = reason
+        if notify:
+            self.queue_notification(task_id, "operator", reason=notify)
+
     async def dispatch_v2(self, task, state):
         task_id = task["id"]
         if hashlib.sha256(state["plan"].encode()).hexdigest() != state.get("approved_plan"):
@@ -1351,97 +1728,81 @@ class PiWorkflow:
         # A post-question resume is a reconciled pre-push retry: the persisted
         # journal and approved bundle stay bound to the task, but the old wire
         # correlation is dropped and the next assignment gets a fresh run_id.
-        timeout_resume = bool(state.get("worker_timeout_resume"))
-        if timeout_resume:
-            # A confirmed timeout continues the *same* run from its durable
-            # checkpoint. The prior request identity is kept for the Worker's
-            # single-use consume; transport issues a brand-new request_id.
-            run_id = state["run_id"]
+        # A confirmed stop or timeout continues the *same* run. The prior request
+        # identity is kept for the Worker's single-use consume; transport issues
+        # a brand-new request_id and negotiates accept again.
+        resume_kind = queued_checkpoint_resume(state)
+        # Do not leave dispatch until a compatible idle worker can take this
+        # resume. A later reserve failure is requeued the same way; it must not
+        # become an operator hold that drops the prior ids.
+        if resume_kind and not self._checkpoint_resume_ready(task_id, resume_kind):
+            return
+        if resume_kind:
+            run_id = state.get("run_id")
             prior_request_id = state.get("request_id")
             if not valid_id(run_id) or not valid_id(prior_request_id):
-                raise ValueError("Invalid Pi timeout resume identity")
+                raise ValueError("Invalid Pi checkpoint resume identity")
             state.pop("worker_timeout_resume", None)
+            state.pop("worker_stop_resume", None)
+            clear_checkpoint_markers(state)
+            clear_stop_pending(state)
         else:
             state.pop("worker_resume", None)
             state.pop("request_id", None)
             state.pop("durable_reserve", None)
+            clear_checkpoint_markers(state)
+            clear_stop_pending(state)
             run_id = uuid4().hex
             state["run_id"] = run_id
+            prior_request_id = None
         transport_timeout = pi_worker_transport_timeout()
-        if timeout_resume:
+        if resume_kind:
             self.save(task_id, "submitted", state)  # commit before the socket can send anything
         else:
             with transaction() as conn:
                 self._save_new_run(conn, task_id, "submitted", state)
+        superseded = False
+
         async def durable(message, ids):
-            state["request_id"] = ids["request_id"]
-            if message.get("status") == "question":
-                questions = [nonempty(question, 2000) for question in message["questions"]]
-                state["worker_questions"] = questions
-                link = message.get("link")
-                if isinstance(link, str) and link.strip():
-                    state["worker_question_link"] = link.strip()
-                else:
-                    state.pop("worker_question_link", None)
-                state["held_from"] = "submitted_question"
-                self.bind_question_checkpoint(state)
-                self.record_worker_subagents(state, ids["run_id"])
-                self.record_worker_root(state, ids["run_id"])
-                state.pop("durable_reserve", None)
-                state.pop("worker_timeout_checkpointed", None)
-                state["publish_started"] = False
-                self.save(task_id, "publishing_question", state, reason="Unity Pi asked a blocking question")
-                return
-            if message.get("status") == "completed":
-                state.pop("durable_reserve", None)
-                state.pop("worker_timeout_checkpointed", None)
-                checkpoint = message.get("checkpoint")
-                if isinstance(checkpoint, dict) and isinstance(checkpoint.get("worktree"), str) and checkpoint["worktree"].strip():
-                    with connect() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET worktree_path=? WHERE id=? AND worktree_path IS NULL",
-                            (checkpoint["worktree"], task_id),
-                        )
-                state.update(sha=message["sha"], worker_result=message, approved_sha=message["sha"])
-                self.record_worker_subagents(state, ids["run_id"])
-                self.record_worker_root(state, ids["run_id"])
-                self.save(task_id, "pr", state)
-                return
-            state["held_from"] = "submitted"
-            self.record_worker_subagents(state, ids["run_id"])
-            self.record_worker_root(state, ids["run_id"])
-            if message.get("status") == "uncertain":
-                self.hold_operator(task_id, state,
-                                   "Unity assignment outcome uncertain; verify Worker journal and remote")
-                return
-            if message.get("status") == TIMEOUT_CHECKPOINTED:
-                reason = worker_failure_reason(message.get("reason"))
-                state["worker_failure_reason"] = reason
-                if timeout_resume:
-                    # One explicit continuation only: a timeout inside the resumed
-                    # attempt is an ordinary failure, never another resumable slot.
-                    state.pop("durable_reserve", None)
-                    state.pop("worker_timeout_checkpointed", None)
-                    self.hold_operator(task_id, state,
-                                       "Unity Pi timed out again during the resumed attempt; operator reconciliation required",
-                                       notify=False)
-                else:
-                    state["worker_timeout_checkpointed"] = True
-                    state["held_from"] = "submitted_timeout"
-                    # Keep the durable reservation bound to the prior request so
-                    # the checkpoint can be consumed exactly once.
-                    self.hold_operator(task_id, state,
-                                       "Unity Pi timed out with a confirmed checkpoint; Continue resumes it once",
-                                       notify=False)
-                return
-            reason = worker_failure_reason(message.get("reason"))
-            state["worker_failure_reason"] = reason
-            state.pop("durable_reserve", None)
-            state.pop("worker_timeout_checkpointed", None)
-            self.hold_operator(task_id, state, f"Unity failed ({reason}); reconcile before retrying", notify=False)
+            nonlocal superseded
+            notify = None
+            persisted = None
+            with transaction() as conn:
+                row = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+                if row is None:
+                    superseded = True
+                    return DURABLE_STALE
+                current = json.loads(row["state"])
+                # A REST stop and a later resume both write this row. Apply the
+                # terminal only to the attempt that produced it.
+                if (row["phase"] != "submitted" or current.get("run_id") != ids.get("run_id")
+                        or current.get("request_id") != ids.get("request_id")):
+                    superseded = True
+                    return DURABLE_STALE
+                notify = self._apply_worker_terminal(conn, task_id, current, message, ids, resume_kind)
+                persisted = current
+            if persisted is not None:
+                state.clear()
+                state.update(persisted)
+            if notify:
+                self.queue_notification(task_id, "operator", reason=notify)
+            return DURABLE_SAVED
 
         async def reserve(message):
-            self.reserve_worker(task_id, message)
+            if resume_kind:
+                required = checkpoint_resume_capability(resume_kind)
+                if required not in set(message.get("accept") or ()):
+                    raise PiWorkerUnavailable(
+                        "checkpoint resume worker did not negotiate the required capability")
+            try:
+                self.reserve_worker(task_id, message)
+            except PiWorkerUncertain as exc:
+                # The assignment has not been sent. Losing the resume form here
+                # would turn an occupied slot into an operator hold.
+                if resume_kind:
+                    raise PiWorkerUnavailable(
+                        "checkpoint resume is waiting for a free Pi Worker reservation") from exc
+                raise
             state["request_id"] = message["request_id"]
             state["durable_reserve"] = message["run_id"]
 
@@ -1451,19 +1812,20 @@ class PiWorkflow:
                 approved_plan=self.worker_plan(state), review_notes="", guard=state["guard"],
                 timeout=transport_timeout,
                 durable=durable, reserve=reserve,
-                **({"prior_run": run_id, "prior_request_id": prior_request_id} if timeout_resume else {}))
+                **({"prior_run": run_id, "prior_request_id": prior_request_id} if resume_kind else {}))
         except PiWorkerUnavailable:
-            if timeout_resume:
-                state["worker_timeout_resume"] = True
-            self.save(task_id, "dispatch", state)
+            self._requeue_unsent(task_id, run_id, resume_kind)
+            return
+        except PiWorkerStaleTerminal:
             return
         except Exception:
-            state["held_from"] = "submitted"
-            self.record_worker_subagents(state, run_id)
-            self.record_worker_root(state, run_id)
-            self.hold_operator(task_id, state, "Unity assignment outcome uncertain; verify Worker journal and remote")
+            if superseded:
+                return
+            self._hold_uncertain_attempt(task_id, run_id)
             return
 
+        if superseded:
+            return
         if outcome["status"] == "question":
             questions = [nonempty(question, 2000) for question in outcome["questions"]]
             if state.get("worker_question_iterations", 0) >= 1:
@@ -1710,27 +2072,34 @@ class PiWorkflow:
                 accepted.append(task_id)
         return accepted
 
-    async def continue_timeout(self, task_id):
-        """Resume a confirmed Unity Pi timeout checkpoint exactly once.
+    async def continue_checkpoint(self, task_id):
+        """Resume a confirmed stop or timeout checkpoint on the same run.
 
-        The Worker already durably stored a ``timeout_checkpointed`` result and
-        a local ``pi_timeout`` journal. Continue keeps the same ``run_id`` and
-        prior ``request_id`` so the next assignment is a validated resume with a
-        brand-new request identity; the Worker atomically consumes its
-        checkpoint and never auto-replays it.
+        Continue keeps ``run_id`` and the confirmed ``request_id`` so the next
+        assignment is a validated resume with a new request identity. Accept is
+        negotiated again by transport. Two concurrent calls cannot both commit.
         """
         with connect() as conn:
             row = conn.execute(
-                "SELECT phase, state, branch_name FROM pi_tasks JOIN tasks ON task_id=id WHERE id=?",
+                "SELECT phase, state, branch_name, cleanup_pending FROM pi_tasks JOIN tasks ON task_id=id WHERE id=?",
                 (task_id,),
             ).fetchone()
-        if not row or row["phase"] != "operator":
-            raise ValueError("Task is not waiting for an operator")
+        if not row:
+            raise ValueError("Pi task not found")
         original = row["state"]
+        phase = row["phase"]
         state = json.loads(original)
-        if state.pop("held_from", None) != "submitted_timeout" or not state.get("worker_timeout_checkpointed"):
-            raise ValueError("No confirmed Unity Pi timeout checkpoint to continue")
-        run_id = state["run_id"]
+        kind = checkpoint_resume_kind(phase, state)
+        if kind is None:
+            raise ValueError("No confirmed Unity Pi checkpoint to continue")
+        if row["cleanup_pending"]:
+            raise ValueError("Очистка worktree в очереди")
+        if state.get("worktree_cleaned"):
+            raise ValueError("Worktree удалён")
+        run_id = state.get("run_id")
+        prior_request_id = state.get("request_id")
+        if not valid_id(run_id) or not valid_id(prior_request_id):
+            raise ValueError("Invalid Pi checkpoint resume identity")
         if pi_worker_transport.active(run_id):
             raise ValueError("Worker operation has not settled")
         branch = row["branch_name"]
@@ -1742,13 +2111,29 @@ class PiWorkflow:
                 raise ValueError("Cannot continue: task branch exists on the remote")
             await asyncio.to_thread(require_head, state["url"], "main", guard["base"])
         pi_worker_transport.release(run_id)
-        state.pop("publish_started", None)
-        state["worker_timeout_resume"] = True
         with transaction() as conn:
             current = conn.execute("SELECT phase,state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
-            if not current or current["phase"] != "operator" or current["state"] != original:
+            task = conn.execute("SELECT cleanup_pending FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not current or current["phase"] != phase or current["state"] != original:
                 raise ValueError("Checkpoint changed")
-            self._save(conn, task_id, "dispatch", state)
+            if task and task["cleanup_pending"]:
+                raise ValueError("Очистка worktree в очереди")
+            fresh = json.loads(current["state"])
+            if checkpoint_resume_kind(current["phase"], fresh) != kind:
+                raise ValueError("Checkpoint changed")
+            if fresh.get("worktree_cleaned"):
+                raise ValueError("Worktree удалён")
+            if fresh.get("run_id") != run_id or fresh.get("request_id") != prior_request_id:
+                raise ValueError("Checkpoint changed")
+            if pi_worker_transport.active(run_id):
+                raise ValueError("Worker operation has not settled")
+            fresh.pop("held_from", None)
+            fresh.pop("publish_started", None)
+            clear_stop_pending(fresh)
+            fresh.pop("worker_timeout_resume", None)
+            fresh.pop("worker_stop_resume", None)
+            fresh["worker_stop_resume" if kind == "stop" else "worker_timeout_resume"] = True
+            self._save(conn, task_id, "dispatch", fresh)
         self.schedule()
 
     async def resume(self, task_id, *, run_id=None, confirmed_sha=None, question_id=None, retry_worker=False, replan=False):

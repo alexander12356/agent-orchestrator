@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
+
 import pytest
 
 import app.dispatcher as dispatcher_module
@@ -16,7 +18,9 @@ from app import pi_route
 from app.config import settings
 from app.database import connect, now
 from app.main import dispatcher
-from app.pi_worker_protocol import QUESTION, RESULT, ROSTER, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation
+from app.pi_worker_protocol import (
+    ACK, PI_UNITY_STOP, QUESTION, RESULT, ROSTER, STOPPED_CHECKPOINTED, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation,
+)
 from app.pi_worker_transport import PiWorkerUncertain, pi_worker_transport
 
 REPO = "https://github.com/Owner/Unity.git"
@@ -93,6 +97,23 @@ def socket(client):
     })
 
 
+def capability_socket(client, capabilities):
+    return client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers={
+        "Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
+        "X-Pi-Worker-Capabilities": capabilities,
+    })
+
+
+def stopped_result(assignment):
+    return {**correlation(assignment), "type": RESULT, "status": STOPPED_CHECKPOINTED}
+
+
+def pi_row(task_id):
+    with connect() as conn:
+        row = conn.execute("SELECT phase, state FROM pi_tasks WHERE task_id=?", (task_id,)).fetchone()
+    return row["phase"], json.loads(row["state"])
+
+
 def cleanup_socket(client):
     return client.websocket_connect("/ws/worker/pi-v1", subprotocols=[SUBPROTOCOL], headers={
         "Authorization": f"Bearer {settings.worker_token}", "X-Pi-Worker-Guard": "1",
@@ -116,6 +137,27 @@ def next_assignment(worker):
         message = worker.receive_json()
         if message.get("type") == "PI_UNITY_ASSIGN":
             return message
+
+
+def receive_json_if_ready(worker, timeout=0.25):
+    """Next websocket JSON frame, or None if the worker stays silent."""
+    async def peek():
+        with anyio.move_on_after(timeout):
+            return await worker._send_rx.receive()
+        return None
+
+    message = worker.portal.call(peek)
+    if message is None:
+        return None
+    text = message.get("text")
+    return json.loads(text) if text is not None else message
+
+
+def wait_job(task, timeout=2):
+    deadline = time.monotonic() + timeout
+    while task["id"] in pi_route.pi_workflow.jobs and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert task["id"] not in pi_route.pi_workflow.jobs
 
 
 def install_telegram(monkeypatch, tmp_path, ok=True):
@@ -1002,10 +1044,12 @@ def test_v2_control_stop_stale_after_submitted_fails_closed(client, harness):
     with socket(client) as worker:
         client.portal.call(pi_route.pi_workflow.schedule)
         assignment = worker.receive_json()
-        submitted = wait(client, task, lambda view: view["pi"]["phase"] == "submitted")
+        submitted = wait(client, task, lambda view: (
+            view["pi"]["phase"] == "submitted"
+            and "воркер без capability" in (view["pi"]["controls"]["stop"]["reason"] or "")))
         controls = submitted["pi"]["controls"]
         assert controls["stop"]["enabled"] is False
-        assert "cancel is unavailable" in controls["stop"]["reason"]
+        assert "воркер без capability" in controls["stop"]["reason"]
         assert controls["restart"]["enabled"] is False
         assert controls["continue"]["enabled"] is False
         stale_resp = client.post(f"/api/tasks/{task['id']}/pi/control",
@@ -1015,7 +1059,7 @@ def test_v2_control_stop_stale_after_submitted_fails_closed(client, harness):
         fresh_resp = client.post(f"/api/tasks/{task['id']}/pi/control",
                                  json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]})
         assert fresh_resp.status_code == 409
-        assert "Stop is not available" in fresh_resp.json()["detail"]
+        assert "воркер без capability" in fresh_resp.json()["detail"]
     harness.gh.assert_not_called()
 
 
@@ -2196,3 +2240,639 @@ def test_send_pending_cleanup_routes_pi_to_transport_and_continues_past_offline_
     assert pi_message["type"] == "CLEANUP_WORKTREE"
     assert pi_message["task_id"] == pi_task["id"]
     assert pi_message["pi"] is True
+
+
+def test_v2_submitted_stop_requests_one_frame_and_keeps_the_slot(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert submitted["pi"]["phase"] == "submitted"
+        assert submitted["pi"]["controls"]["stop"] == {"enabled": True, "kind": "immediate", "reason": None}
+        pending = pi_worker_transport.pending
+        frames = []
+        original = pending.socket.send_json
+
+        async def capture(message):
+            frames.append(message)
+            return await original(message)
+
+        pending.socket.send_json = capture
+        result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]})
+        assert result.status_code == 200, result.text
+        assert result.json() == {"action": "stop", "status": "stop_requested"}
+        stops = [frame for frame in frames if frame.get("type") == PI_UNITY_STOP]
+        assert stops == [{**correlation(assignment), "type": PI_UNITY_STOP}]
+        phase_name, saved = pi_row(task["id"])
+        assert phase_name == "submitted"
+        assert saved["stop_requested"] is True
+        assert saved.get("durable_reserve") == assignment["run_id"]
+        assert task["id"] in pi_route.pi_workflow.jobs
+        assert pi_worker_transport.pending is pending
+        assert pi_worker_transport.pending.ids["run_id"] == assignment["run_id"]
+        view = client.get(f"/api/tasks/{task['id']}").json()
+        assert view["pi"]["phase"] == "submitted"
+        assert view["pi"]["stopping"] is True
+        assert view["pi"]["controls"]["stop"] == {
+            "enabled": False, "kind": None, "reason": "Остановка запрошена"}
+        assert view["pi"]["controls"]["continue"] == {
+            "enabled": False, "kind": None, "reason": "Остановка запрошена"}
+        assert view["status"] == "pi_running"
+
+
+def test_v2_submitted_stop_without_capability_sends_nothing(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "timeout_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: (
+            view["pi"]["phase"] == "submitted"
+            and "воркер без capability" in (view["pi"]["controls"]["stop"]["reason"] or "")))
+        assert submitted["pi"]["controls"]["stop"]["enabled"] is False
+        result = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]})
+        assert result.status_code == 409, result.text
+        assert "воркер без capability" in result.json()["detail"]
+        worker.send_json({**correlation(assignment), "type": RESULT, "status": "failed",
+                          "error": "no stop", "reason": "aborted"})
+        assert worker.receive_json()["type"] == ACK
+        held = phase(client, task, "operator")
+    assert held["hold_reason"] == "Unity failed (aborted); reconcile before retrying"
+    assert "stop_requested" not in pi_row(task["id"])[1]
+
+
+def test_v2_submitted_stop_rejects_stale_tokens_and_repeats_without_a_second_frame(client, harness):
+    task = create(client)
+    queued = phase(client, task, "dispatch")
+    dispatch_token = queued["pi"]["checkpoint"]
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        fresh = submitted["pi"]["checkpoint"]
+        stale = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "stop", "checkpoint": dispatch_token})
+        assert stale.status_code == 409
+        assert "Checkpoint changed" in stale.json()["detail"]
+        pending = pi_worker_transport.pending
+        frames = []
+        original = pending.socket.send_json
+
+        async def capture(message):
+            frames.append(message)
+            return await original(message)
+
+        pending.socket.send_json = capture
+
+        async def race():
+            return await asyncio.gather(
+                pi_route.pi_workflow.control(task["id"], "stop", fresh),
+                pi_route.pi_workflow.control(task["id"], "stop", fresh),
+                return_exceptions=True,
+            )
+
+        results = client.portal.call(race)
+        assert sum(isinstance(item, dict) and item.get("status") == "stop_requested" for item in results) == 1
+        assert sum(isinstance(item, ValueError) for item in results) == 1
+        assert [frame for frame in frames if frame.get("type") == PI_UNITY_STOP] == [
+            {**correlation(assignment), "type": PI_UNITY_STOP}]
+        pending_view = client.get(f"/api/tasks/{task['id']}").json()
+        pending_token = pending_view["pi"]["checkpoint"]
+        assert pending_token != fresh
+        repeat = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": pending_token})
+        assert repeat.status_code == 200, repeat.text
+        assert repeat.json() == {"action": "stop", "status": "stop_requested"}
+        assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["checkpoint"] == pending_token
+        assert [frame for frame in frames if frame.get("type") == PI_UNITY_STOP] == [
+            {**correlation(assignment), "type": PI_UNITY_STOP}]
+        old = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "stop", "checkpoint": fresh})
+        assert old.status_code == 409
+        assert "Checkpoint changed" in old.json()["detail"]
+
+
+def test_v2_stopped_checkpoint_opens_continue_and_frees_the_slot(client, harness, monkeypatch, tmp_path):
+    messages = install_telegram(monkeypatch, tmp_path)
+    task = create(client, "Stop")
+    other = create(client, "Next")
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        pi_worker_transport.receive(Mock(), stopped_result(assignment))
+        assert pi_row(task["id"])[0] == "submitted"
+        foreign = {**correlation(assignment), "request_id": "ab" * 16, "type": RESULT,
+                   "status": STOPPED_CHECKPOINTED}
+        worker.send_json(foreign)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        worker.send_json(stopped_result(assignment))
+        ack = worker.receive_json()
+        assert ack["type"] == ACK
+        wait_messages(messages, 1)
+        assert len(messages) == 1
+        assert "operator_stop" in messages[0]
+        assert "timed out" not in messages[0]
+        phase_name, saved = pi_row(task["id"])
+        assert phase_name == "stopped"
+        assert saved["held_from"] == "submitted_stopped"
+        assert saved["worker_checkpoint_kind"] == "stop"
+        assert saved["run_id"] == assignment["run_id"]
+        assert saved["request_id"] == assignment["request_id"]
+        assert "durable_reserve" not in saved
+        assert "stop_requested" not in saved
+        assert "worker_timeout_checkpointed" not in saved
+        deadline = time.monotonic() + 2
+        while pi_worker_transport.pending is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pi_worker_transport.pending is None
+        held = client.get(f"/api/tasks/{task['id']}").json()
+        assert held["hold_reason"] == "operator_stop"
+        assert "timed out" not in held["hold_reason"] and "timeout" not in held["hold_reason"]
+        assert held["pi"]["stopping"] is False
+        assert held["pi"]["controls"]["continue"] == {
+            "enabled": True, "kind": "worker_stop_resume", "reason": None}
+        assert held["pi"]["controls"]["restart"]["reason"] == "Use Continue to resume the stopped stage"
+        assert held["pi"]["controls"]["cleanup"]["enabled"] is False
+        assert "защищён" in held["pi"]["controls"]["cleanup"]["reason"]
+        cleanup = client.post(f"/api/tasks/{task['id']}/pi/control",
+                              json={"action": "cleanup", "checkpoint": held["pi"]["checkpoint"]})
+        assert cleanup.status_code == 409
+        assert "защищён" in cleanup.json()["detail"]
+        wait(client, other, lambda view: view["pi"]["phase"] in {"dispatch", "submitted"})
+        other_assignment = next_assignment(worker)
+        assert other_assignment["task_id"] == other["id"]
+        assert other_assignment["run_id"] != assignment["run_id"]
+        time.sleep(0.2)
+        assert sum("operator_stop" in message for message in messages) == 1
+        assert not any("timed out" in message for message in messages)
+
+
+def test_v2_stop_continue_reuses_run_and_renegotiates_accept(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        worker.send_json(stopped_result(assignment))
+        assert worker.receive_json()["type"] == ACK
+        held = phase(client, task, "stopped")
+    assert held["pi"]["controls"]["continue"]["enabled"] is True
+    harness.remote[task["branch_name"]] = FIRST
+    drifted = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+    assert drifted.status_code == 409
+    assert "branch exists" in drifted.json()["detail"]
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "stopped"
+    harness.remote.pop(task["branch_name"])
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET cleanup_pending=1 WHERE id=?", (task["id"],))
+    blocked = client.post(f"/api/tasks/{task['id']}/pi/control",
+                          json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+    assert blocked.status_code == 409
+    assert "Очистка" in blocked.json()["detail"]
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET cleanup_pending=0 WHERE id=?", (task["id"],))
+    monkey_active = pi_worker_transport.active
+    pi_worker_transport.active = lambda run_id: True
+    try:
+        active = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+    finally:
+        pi_worker_transport.active = monkey_active
+    assert active.status_code == 409
+    assert "not settled" in active.json()["detail"]
+    with capability_socket(client, "stop_checkpointed,timeout_checkpointed") as worker:
+        async def race():
+            return await asyncio.gather(
+                pi_route.pi_workflow.control(task["id"], "continue", held["pi"]["checkpoint"]),
+                pi_route.pi_workflow.control(task["id"], "continue", held["pi"]["checkpoint"]),
+                return_exceptions=True,
+            )
+
+        results = client.portal.call(race)
+        assert sum(isinstance(item, dict) and item.get("status") == "resumed" for item in results) == 1
+        assert sum(isinstance(item, Exception) for item in results) == 1
+        resume = next_assignment(worker)
+        assert resume["run_id"] == assignment["run_id"]
+        assert resume["prior_run"] == assignment["run_id"]
+        assert resume["prior_request_id"] == assignment["request_id"]
+        assert resume["request_id"] != assignment["request_id"]
+        assert resume["accept"] == ["stop_checkpointed", "timeout_checkpointed"]
+        resumed = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": resumed["pi"]["checkpoint"]}).status_code == 200
+        second = worker.receive_json()
+        assert second["type"] == PI_UNITY_STOP
+        assert second["request_id"] == resume["request_id"]
+        assert second["request_id"] != assignment["request_id"]
+
+
+def test_v2_legacy_timeout_checkpoint_and_queued_resume_still_continue(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "timeout_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        worker.send_json({**correlation(assignment), "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                          "error": "Pi Unity phase timed out with a durable checkpoint", "reason": "timeout"})
+        held = phase(client, task, "operator")
+    phase_name, saved = pi_row(task["id"])
+    assert phase_name == "operator"
+    saved.pop("worker_checkpoint_kind", None)
+    saved["worker_timeout_checkpointed"] = True
+    with connect() as conn:
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(saved), task["id"]))
+    legacy = client.get(f"/api/tasks/{task['id']}").json()
+    assert legacy["pi"]["controls"]["continue"] == {
+        "enabled": True, "kind": "worker_timeout_resume", "reason": None}
+    assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                       json={"action": "continue", "checkpoint": legacy["pi"]["checkpoint"]}).status_code == 202
+    with capability_socket(client, "timeout_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        resume = next_assignment(worker)
+        assert resume["run_id"] == assignment["run_id"]
+        assert resume["prior_request_id"] == assignment["request_id"]
+        assert resume["request_id"] != assignment["request_id"]
+        worker.send_json({**correlation(resume), "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                          "error": "again", "reason": "timeout"})
+        again = phase(client, task, "operator")
+    assert again["pi"]["controls"]["continue"]["enabled"] is False
+    again_phase, again_state = pi_row(task["id"])
+    assert again_phase == "operator"
+    assert again_state.get("held_from") == "submitted"
+    assert "worker_checkpoint_kind" not in again_state
+    assert "worker_timeout_checkpointed" not in again_state
+    assert "durable_reserve" not in again_state
+
+    queued = create(client, "Legacy resume")
+    phase(client, queued, "dispatch")
+    wait(client, queued, lambda _: queued["id"] not in pi_route.pi_workflow.jobs)
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (queued["id"],)).fetchone()[0])
+        state["run_id"] = "1" * 32
+        state["request_id"] = "2" * 32
+        state["worker_timeout_resume"] = True
+        state["worker_timeout_checkpointed"] = True
+        conn.execute("UPDATE pi_tasks SET phase='dispatch', state=? WHERE task_id=?",
+                     (json.dumps(state), queued["id"]))
+    client.portal.call(pi_route.pi_workflow.recover)
+    recovered_phase, recovered = pi_row(queued["id"])
+    assert recovered_phase == "dispatch"
+    assert recovered["worker_timeout_resume"] is True
+    with capability_socket(client, "timeout_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        legacy_resume = next_assignment(worker)
+    assert legacy_resume["task_id"] == queued["id"]
+    assert legacy_resume["run_id"] == "1" * 32
+    assert legacy_resume["prior_run"] == "1" * 32
+    assert legacy_resume["prior_request_id"] == "2" * 32
+    assert legacy_resume["request_id"] != "2" * 32
+
+
+def test_v2_completed_terminal_wins_over_pending_stop(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        harness.remote[task["branch_name"]] = FIRST
+        report(worker, assignment, FIRST)
+        done = phase(client, task, "done")
+    assert done["pi"]["phase"] == "done"
+    assert done["hold_reason"] != "operator_stop"
+    _, saved = pi_row(task["id"])
+    assert "stop_requested" not in saved
+    assert saved.get("worker_checkpoint_kind") != "stop"
+    assert saved.get("held_from") != "submitted_stopped"
+
+
+def test_v2_unconfirmed_stop_send_does_not_promise_continue(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        pending = pi_worker_transport.pending
+        original = pending.socket.send_json
+        attempts = []
+
+        async def fail_stop(message):
+            if isinstance(message, dict) and message.get("type") == PI_UNITY_STOP:
+                attempts.append(message)
+                raise RuntimeError("stop send failed")
+            return await original(message)
+
+        pending.socket.send_json = fail_stop
+        failed = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]})
+        assert failed.status_code == 409, failed.text
+        assert "не подтверждена" in failed.json()["detail"]
+        assert len(attempts) == 1
+        view = client.get(f"/api/tasks/{task['id']}").json()
+        assert view["pi"]["phase"] == "submitted"
+        assert view["pi"]["stopping"] is False
+        assert view["pi"]["controls"]["stop"]["reason"] == "Остановка не подтверждена: отправка STOP не удалась"
+        assert view["pi"]["controls"]["continue"]["enabled"] is False
+        assert view["pi"]["controls"]["continue"]["kind"] != "worker_stop_resume"
+        assert task["id"] in pi_route.pi_workflow.jobs
+        assert pi_worker_transport.pending is not None
+        phase_name, saved = pi_row(task["id"])
+        assert phase_name == "submitted"
+        assert saved["durable_reserve"] == assignment["run_id"]
+        assert saved.get("worker_checkpoint_kind") != "stop"
+        repeat = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+        assert repeat.status_code == 409
+        assert len(attempts) == 1
+        assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["checkpoint"] == view["pi"]["checkpoint"]
+
+
+def test_v2_disconnect_after_stop_request_keeps_reservation(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+    held = phase(client, task, "operator")
+    assert held["pi"]["held_from"] == "submitted"
+    assert held["pi"]["stopping"] is False
+    assert held["pi"]["controls"]["continue"]["enabled"] is False
+    assert "not confirmed" in held["hold_reason"]
+    _, saved = pi_row(task["id"])
+    assert saved["durable_reserve"] == assignment["run_id"]
+    assert "stop_requested" not in saved
+    assert saved.get("worker_checkpoint_kind") != "stop"
+    client.portal.call(pi_route.pi_workflow.schedule)
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["phase"] == "operator"
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        other = create(client, "Blocked")
+        with connect() as conn:
+            other_state = json.loads(conn.execute(
+                "SELECT state FROM pi_tasks WHERE task_id=?", (other["id"],)).fetchone()[0])
+            other_state["run_id"] = "9" * 32
+            other_state.pop("request_id", None)
+            other_state.pop("durable_reserve", None)
+            conn.execute("UPDATE pi_tasks SET phase='submitted', state=? WHERE task_id=?",
+                         (json.dumps(other_state), other["id"]))
+        with pytest.raises(PiWorkerUncertain, match="reservation"):
+            pi_route.pi_workflow.reserve_worker(other["id"], {"run_id": "9" * 32, "request_id": "8" * 32})
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+
+
+def test_v2_restart_during_pending_stop_ignores_a_late_result(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        client.portal.call(pi_route.pi_workflow.recover)
+        recovered = client.get(f"/api/tasks/{task['id']}").json()
+        assert recovered["pi"]["phase"] == "operator"
+        assert recovered["pi"]["held_from"] == "submitted"
+        assert recovered["pi"]["stopping"] is False
+        assert "not confirmed" in recovered["hold_reason"]
+        assert recovered["pi"]["controls"]["continue"]["enabled"] is False
+        _, saved = pi_row(task["id"])
+        assert saved["durable_reserve"] == assignment["run_id"]
+        assert "stop_requested" not in saved
+        replacement = "f" * 32
+        with connect() as conn:
+            saved["request_id"] = replacement
+            conn.execute("UPDATE pi_tasks SET phase='submitted', state=? WHERE task_id=?",
+                         (json.dumps(saved), task["id"]))
+        worker.send_json(stopped_result(assignment))
+        wait_job(task)
+        assert pi_worker_transport.pending is not None
+        assert pi_worker_transport.pending.ids["request_id"] == assignment["request_id"]
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        assert receive_json_if_ready(worker) is None
+        phase_name, late = pi_row(task["id"])
+        assert phase_name == "submitted"
+        assert late["request_id"] == replacement
+        assert late.get("worker_checkpoint_kind") != "stop"
+        assert late.get("held_from") != "submitted_stopped"
+        assert late["durable_reserve"] == assignment["run_id"]
+
+
+def _assert_stop_resume_waiting(task_id, run_id, request_id):
+    phase_name, saved = pi_row(task_id)
+    assert phase_name == "dispatch"
+    assert saved["run_id"] == run_id
+    assert saved["request_id"] == request_id
+    assert saved.get("worker_stop_resume") is True
+    assert saved.get("held_from") != "submitted"
+    return saved
+
+
+def test_v2_stop_resume_waits_in_dispatch_for_a_compatible_slot(client, harness, monkeypatch):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        worker.send_json(stopped_result(assignment))
+        assert worker.receive_json()["type"] == ACK
+        held = phase(client, task, "stopped")
+    prior_run, prior_request = assignment["run_id"], assignment["request_id"]
+
+    with capability_socket(client, "timeout_checkpointed") as worker:
+        continued = client.post(f"/api/tasks/{task['id']}/pi/control",
+                                json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+        assert continued.status_code == 202, continued.text
+        wait_job(task)
+        _assert_stop_resume_waiting(task["id"], prior_run, prior_request)
+        assert receive_json_if_ready(worker) is None
+
+    schedule = pi_route.pi_workflow.schedule
+    pi_route.pi_workflow.schedule = lambda: None
+    try:
+        other = create(client, "Reserved")
+    finally:
+        pi_route.pi_workflow.schedule = schedule
+    with connect() as conn:
+        other_state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (other["id"],)).fetchone()[0])
+        other_state["run_id"] = "9" * 32
+        other_state["request_id"] = "8" * 32
+        other_state["durable_reserve"] = "9" * 32
+        conn.execute("UPDATE pi_tasks SET phase='submitted', state=? WHERE task_id=?",
+                     (json.dumps(other_state), other["id"]))
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        wait_job(task)
+        _assert_stop_resume_waiting(task["id"], prior_run, prior_request)
+        assert receive_json_if_ready(worker) is None
+        # The pre-check above never calls reserve_worker. Force that path so a
+        # PiWorkerUncertain from an occupied slot cannot drop the resume.
+        original_ready = pi_route.pi_workflow._checkpoint_resume_ready
+        original_reserve = pi_route.pi_workflow.reserve_worker
+        reserved = []
+
+        def counting_reserve(task_id, message):
+            reserved.append(task_id)
+            return original_reserve(task_id, message)
+
+        monkeypatch.setattr(pi_route.pi_workflow, "_checkpoint_resume_ready", lambda *args, **kwargs: True)
+        monkeypatch.setattr(pi_route.pi_workflow, "reserve_worker", counting_reserve)
+        client.portal.call(pi_route.pi_workflow.schedule)
+        wait_job(task)
+        _assert_stop_resume_waiting(task["id"], prior_run, prior_request)
+        assert receive_json_if_ready(worker) is None
+        assert reserved == [task["id"]]
+        monkeypatch.setattr(pi_route.pi_workflow, "_checkpoint_resume_ready", original_ready)
+        monkeypatch.setattr(pi_route.pi_workflow, "reserve_worker", original_reserve)
+    with connect() as conn:
+        other_state.pop("durable_reserve", None)
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(other_state), other["id"]))
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        resume = next_assignment(worker)
+    assert resume["run_id"] == prior_run
+    assert resume["prior_run"] == prior_run
+    assert resume["prior_request_id"] == prior_request
+    assert resume["request_id"] != prior_request
+    assert "stop_checkpointed" in resume["accept"]
+
+
+def test_v2_control_stop_cancel_during_send_marks_uncertain(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        pending = pi_worker_transport.pending
+        started = asyncio.Event()
+        calls = []
+        original = pending.socket.send_json
+
+        async def block_stop(message):
+            if isinstance(message, dict) and message.get("type") == PI_UNITY_STOP:
+                calls.append(message)
+                started.set()
+                await asyncio.Event().wait()
+            return await original(message)
+
+        pending.socket.send_json = block_stop
+
+        async def scenario():
+            control = asyncio.create_task(
+                pi_route.pi_workflow.control(task["id"], "stop", submitted["pi"]["checkpoint"]))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            control.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(control, timeout=2)
+
+        client.portal.call(scenario)
+        phase_name, saved = pi_row(task["id"])
+        assert phase_name == "submitted"
+        assert saved["stop_requested"] is True
+        assert saved["stop_uncertain"] is True
+        assert saved["durable_reserve"] == assignment["run_id"]
+        assert saved.get("worker_checkpoint_kind") != "stop"
+        assert task["id"] in pi_route.pi_workflow.jobs
+        assert pi_worker_transport.pending is not None
+        assert len(calls) == 1
+        view = client.get(f"/api/tasks/{task['id']}").json()
+        assert view["pi"]["stopping"] is False
+        assert view["pi"]["controls"]["continue"]["enabled"] is False
+        assert view["pi"]["controls"]["continue"]["kind"] != "worker_stop_resume"
+        repeat = client.post(f"/api/tasks/{task['id']}/pi/control",
+                             json={"action": "stop", "checkpoint": view["pi"]["checkpoint"]})
+        assert repeat.status_code == 409
+        assert len(calls) == 1
+        assert receive_json_if_ready(worker) is None
+
+
+def test_v2_stop_resume_timeout_offers_one_timeout_continue(client, harness):
+    task = create(client)
+    phase(client, task, "dispatch")
+    with capability_socket(client, "stop_checkpointed,timeout_checkpointed") as worker:
+        client.portal.call(pi_route.pi_workflow.schedule)
+        assignment = next_assignment(worker)
+        submitted = wait(client, task, lambda view: view["pi"]["controls"]["stop"]["enabled"] is True)
+        assert client.post(f"/api/tasks/{task['id']}/pi/control",
+                           json={"action": "stop", "checkpoint": submitted["pi"]["checkpoint"]}).status_code == 200
+        assert worker.receive_json()["type"] == PI_UNITY_STOP
+        worker.send_json(stopped_result(assignment))
+        assert worker.receive_json()["type"] == ACK
+        held = phase(client, task, "stopped")
+    with connect() as conn:
+        _, saved = pi_row(task["id"])
+        saved["pi_session"] = {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "scratch": "/tmp/orchestrator-pi-test",
+            "phase": "submitted",
+        }
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(saved), task["id"]))
+    held = client.get(f"/api/tasks/{task['id']}").json()
+    assert held["pi"]["controls"]["continue"]["kind"] == "worker_stop_resume"
+    with capability_socket(client, "stop_checkpointed,timeout_checkpointed") as worker:
+        continued = client.post(f"/api/tasks/{task['id']}/pi/control",
+                                json={"action": "continue", "checkpoint": held["pi"]["checkpoint"]})
+        assert continued.status_code == 202, continued.text
+        resume = next_assignment(worker)
+        assert resume["run_id"] == assignment["run_id"]
+        assert resume["prior_request_id"] == assignment["request_id"]
+        assert "stop_checkpointed" in resume["accept"]
+        assert "timeout_checkpointed" in resume["accept"]
+        worker.send_json({**correlation(resume), "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                          "error": "Pi Unity phase timed out with a durable checkpoint", "reason": "timeout"})
+        timed = phase(client, task, "operator")
+        deadline = time.monotonic() + 2
+        while pi_worker_transport.pending is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pi_worker_transport.pending is None
+    assert timed["pi"]["held_from"] == "submitted_timeout"
+    assert timed["pi"]["controls"]["continue"] == {
+        "enabled": True, "kind": "worker_timeout_resume", "reason": None}
+    _, timed_state = pi_row(task["id"])
+    assert timed_state["worker_checkpoint_kind"] == "timeout"
+    assert timed_state.get("pi_session", {}).get("id") == "11111111-1111-4111-8111-111111111111"
+    with capability_socket(client, "stop_checkpointed,timeout_checkpointed") as worker:
+        again = client.post(f"/api/tasks/{task['id']}/pi/control",
+                            json={"action": "continue", "checkpoint": timed["pi"]["checkpoint"]})
+        assert again.status_code == 202, again.text
+        second = next_assignment(worker)
+        assert second["prior_request_id"] == resume["request_id"]
+        assert "timeout_checkpointed" in second["accept"]
+        worker.send_json({**correlation(second), "type": RESULT, "status": TIMEOUT_CHECKPOINTED,
+                          "error": "again", "reason": "timeout"})
+        exhausted = phase(client, task, "operator")
+    assert exhausted["pi"]["controls"]["continue"]["enabled"] is False
+    assert exhausted["pi"]["controls"]["continue"]["kind"] != "worker_timeout_resume"
+    exhausted_phase, exhausted_state = pi_row(task["id"])
+    assert exhausted_phase == "operator"
+    assert exhausted_state.get("held_from") == "submitted"
+    assert "worker_checkpoint_kind" not in exhausted_state
+    assert "worker_timeout_checkpointed" not in exhausted_state

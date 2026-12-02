@@ -7,8 +7,14 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.config import settings
 from app.main import dispatcher
-from app.pi_worker_protocol import ACK, ASSIGN, PROGRESS, QUESTION, RESULT, ROSTER, SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation
-from app.pi_worker_transport import PiWorkerTransport, PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport
+from app.pi_worker_protocol import (
+    ACK, ASSIGN, PI_UNITY_STOP, PROGRESS, QUESTION, RESULT, ROSTER, STOP_CHECKPOINTED, STOPPED_CHECKPOINTED,
+    SUBPROTOCOL, TIMEOUT_CHECKPOINTED, correlation, valid_stop, valid_stopped_result,
+)
+from app.pi_worker_transport import (
+    DURABLE_STALE, STOP_ALREADY_COMPLETED, STOP_SENT, STOP_UNCERTAIN, PiWorkerStaleTerminal, PiWorkerTransport,
+    PiWorkerUnavailable, PiWorkerUncertain, pi_worker_transport,
+)
 from app.worker_hub import hub
 
 
@@ -561,5 +567,310 @@ def test_durable_ack_failure_still_releases_after_terminal():
         assert events == ["durable"]
         assert transport.pending is None
         assert any(call.args[0].get("type") == ACK for call in socket.send_json.call_args_list)
+
+    asyncio.run(scenario())
+
+
+def test_stopped_checkpointed_requires_attempt_accept_and_full_correlation():
+    async def without_accept():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        assert STOP_CHECKPOINTED not in transport.pending.accept
+        # The live header is not the attempt contract: gaining it after ASSIGN
+        # must not make a stopped terminal settle or release the slot, and must
+        # not put a STOP frame on a worker that did not negotiate it.
+        transport.capabilities = frozenset({STOP_CHECKPOINTED, TIMEOUT_CHECKPOINTED})
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+        assert not task.done() and transport.pending is not None
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+        assert transport.pending is None
+
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=TIMEOUT_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+
+    asyncio.run(without_accept())
+
+    async def foreign_identity():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        assert transport.pending.accept == frozenset({STOP_CHECKPOINTED})
+        transport.capabilities = frozenset()
+        foreign = (
+            {**ids, "run_id": uuid4().hex},
+            {**ids, "request_id": uuid4().hex},
+            {**ids, "task_id": ids["task_id"] + 1},
+            {**ids, "task_id": str(ids["task_id"])},
+            {**ids, "version": 2},
+        )
+        for ids_override in foreign:
+            transport.receive(socket, {**ids_override, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+            transport.receive(AsyncMock(), {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+            assert not task.done() and transport.pending is not None
+        # Capability plus correlation is not enough: no Stop was requested yet.
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+        assert not task.done() and transport.pending is not None
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_SENT
+        # A timeout mark, raw diagnostics or a proof payload is not this terminal.
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED, "reason": "timeout"})
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED, "error": "diag"})
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED, "proof": {"ok": True}})
+        assert not task.done() and transport.pending is not None
+        terminal = {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED}
+        assert valid_stopped_result(terminal)
+        transport.receive(socket, terminal)
+        result = await task
+        assert result["status"] == STOPPED_CHECKPOINTED
+        assert transport.pending is None
+        with pytest.raises(PiWorkerUncertain):
+            await transport.run(**call)
+
+    asyncio.run(foreign_identity())
+
+
+def test_stop_sends_one_ordered_frame_and_keeps_the_slot():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assign_started = asyncio.Event()
+        release_assign = asyncio.Event()
+
+        async def send_json(message):
+            if message.get("type") == ASSIGN:
+                assign_started.set()
+                await release_assign.wait()
+            elif message.get("type") == PI_UNITY_STOP:
+                assert release_assign.is_set()
+
+        socket.send_json.side_effect = send_json
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await assign_started.wait()
+        request = socket.send_json.call_args.args[0]
+        ids = correlation(request)
+        stop_task = asyncio.create_task(transport.stop(call["run_id"], ids["request_id"]))
+        await asyncio.sleep(0)
+        assert not stop_task.done()
+        assert socket.send_json.call_count == 1
+        assert await transport.stop(uuid4().hex, ids["request_id"]) == STOP_UNCERTAIN
+        assert await transport.stop(call["run_id"], uuid4().hex) == STOP_UNCERTAIN
+        release_assign.set()
+        assert await stop_task == STOP_SENT
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_SENT
+        frames = [item.args[0] for item in socket.send_json.call_args_list]
+        stops = [frame for frame in frames if frame.get("type") == PI_UNITY_STOP]
+        assert frames[0]["type"] == ASSIGN
+        assert stops == [{**ids, "type": PI_UNITY_STOP}]
+        assert valid_stop(stops[0])
+        assert not valid_stop({**stops[0], "task_id": True})
+        assert not valid_stop({key: value for key, value in stops[0].items() if key != "request_id"})
+        # STOP does not settle the attempt or free the slot; RESULT still does.
+        assert transport.pending is not None and not transport.pending.abandoned
+        assert not transport.pending.terminal.is_set()
+        assert not task.done()
+        assert transport.release(call["run_id"]) is False
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+        assert (await task)["status"] == STOPPED_CHECKPOINTED
+        assert transport.pending is None
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_ALREADY_COMPLETED
+        assert [frame for frame in socket.send_json.call_args_list if frame.args[0].get("type") == PI_UNITY_STOP] == [
+            socket.send_json.call_args_list[1],
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_stop_is_not_sent_after_terminal_or_when_send_is_unconfirmed():
+    async def after_terminal():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_ALREADY_COMPLETED
+        await task
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_ALREADY_COMPLETED
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+
+    asyncio.run(after_terminal())
+
+    async def send_fails():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+
+        async def send_json(message):
+            if message.get("type") == PI_UNITY_STOP:
+                raise OSError("disconnected")
+
+        socket.send_json.side_effect = send_json
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
+        assert transport.pending is not None and not task.done()
+        assert sum(item.args[0].get("type") == PI_UNITY_STOP for item in socket.send_json.call_args_list) == 1
+        # The failed stop does not cancel the RESULT wait or release the slot.
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+        assert transport.pending is None
+
+    asyncio.run(send_fails())
+
+    async def disconnect():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.detach(socket)
+        with pytest.raises(PiWorkerUncertain):
+            await task
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_UNCERTAIN
+        assert transport.pending is not None
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        assert transport.release(call["run_id"]) is True
+        assert transport.pending is None
+
+    asyncio.run(disconnect())
+
+    async def concurrent_and_reentrant():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send_json(message):
+            if message.get("type") == PI_UNITY_STOP:
+                started.set()
+                await release.wait()
+
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        socket.send_json.side_effect = send_json
+        first = asyncio.create_task(transport.stop(call["run_id"], ids["request_id"]))
+        await started.wait()
+        second = asyncio.create_task(transport.stop(call["run_id"], ids["request_id"]))
+        await asyncio.sleep(0)
+        assert not second.done() and transport.pending is not None and not task.done()
+        release.set()
+        assert await first == STOP_SENT and await second == STOP_SENT
+        assert sum(item.args[0].get("type") == PI_UNITY_STOP for item in socket.send_json.call_args_list) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert transport.pending is not None
+
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        seen = []
+
+        async def reserve(request):
+            seen.append(await transport.stop(request["run_id"], request["request_id"]))
+
+        call = args()
+        task = asyncio.create_task(transport.run(**call, reserve=reserve))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        assert seen == [STOP_UNCERTAIN]
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "Unity failed"})
+        await task
+
+    asyncio.run(concurrent_and_reentrant())
+
+
+def test_stopped_checkpointed_rejects_extra_fields_without_typeerror():
+    terminal = {
+        "type": RESULT, "version": 1, "run_id": uuid4().hex, "request_id": uuid4().hex,
+        "task_id": 31, "status": STOPPED_CHECKPOINTED,
+    }
+    assert valid_stopped_result(terminal)
+    rejected = (
+        {**terminal, "reason": None},
+        {**terminal, "reason": []},
+        {**terminal, "reason": 1},
+        {**terminal, "note": "extra"},
+        {**terminal, "error": None},
+        {key: value for key, value in terminal.items() if key != "status"},
+    )
+    for message in rejected:
+        assert valid_stopped_result(message) is False
+
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities=STOP_CHECKPOINTED)
+        call = args()
+        task = asyncio.create_task(transport.run(**call))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        assert await transport.stop(call["run_id"], ids["request_id"]) == STOP_SENT
+        for extra in ({"reason": None}, {"reason": []}, {"reason": {"kind": "stop"}}, {"proof": True}):
+            transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED, **extra})
+            assert not task.done() and transport.pending is not None
+        # A non-string reason on an ordinary failure must not raise either.
+        transport.receive(socket, {**ids, "type": RESULT, "status": "failed", "error": "x", "reason": []})
+        assert not task.done() and transport.pending is not None
+        transport.receive(socket, {**ids, "type": RESULT, "status": STOPPED_CHECKPOINTED})
+        assert (await task)["status"] == STOPPED_CHECKPOINTED
+        assert transport.pending is None
+
+    asyncio.run(scenario())
+
+
+def test_durable_stale_terminal_is_not_acked_or_released():
+    async def scenario():
+        transport = PiWorkerTransport()
+        socket = AsyncMock()
+        assert transport.attach(socket, capabilities="question")
+        call = args()
+
+        async def durable(message, ids):
+            return DURABLE_STALE
+
+        task = asyncio.create_task(transport.run(**call, durable=durable))
+        await asyncio.sleep(0)
+        ids = correlation(socket.send_json.call_args.args[0])
+        transport.receive(socket, {**ids, "type": QUESTION, "questions": ["Which asset?"]})
+        with pytest.raises(PiWorkerStaleTerminal):
+            await task
+        assert transport.pending is not None
+        assert [item.args[0]["type"] for item in socket.send_json.call_args_list] == [ASSIGN]
+        assert transport.release(call["run_id"]) is True
+        assert transport.pending is None
 
     asyncio.run(scenario())

@@ -1,14 +1,15 @@
 """Server-side callable for the Pi tool; independent of legacy stages."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
 from .pi_worker_protocol import (
-    ACK, ASSIGN, ASSIGN_CAPABILITIES, CAPABILITIES, PROGRESS, QUESTION, RESULT, ROSTER, SHA, TIMEOUT_CHECKPOINTED,
+    ACK, ASSIGN, ASSIGN_CAPABILITIES, CAPABILITIES, PI_UNITY_STOP, PROGRESS, QUESTION, RESULT, ROSTER, SHA,
+    STOP_CHECKPOINTED, STOPPED_CHECKPOINTED, TIMEOUT_CHECKPOINTED,
     VERSION, correlation, parse_capabilities, valid_assignment, valid_progress, valid_questions,
-    valid_safe_link,
+    valid_safe_link, valid_stop, valid_stopped_result,
 )
 
 
@@ -23,6 +24,26 @@ class PiWorkerUncertain(RuntimeError):
     """Do not retry without reconciling the worker journal and Git refs."""
 
 
+class PiWorkerStaleTerminal(Exception):
+    """The durable callback rejected this terminal as stale.
+
+    The slot stays reserved and no ACK is sent. Callers must not rewrite the
+    attempt from the rejected message.
+    """
+
+
+# Results of PiWorkerTransport.stop. A missed socket or failed send is a value, not an exception.
+STOP_SENT = "sent"
+STOP_ALREADY_COMPLETED = "already_completed"
+STOP_UNCERTAIN = "uncertain"
+
+# Durable-callback verdicts. Only ``DURABLE_STALE`` withholds ACK and slot release.
+# A missing return (``None``) still means the outcome was accepted, so existing
+# callbacks keep the ACK they have today.
+DURABLE_SAVED = "saved"
+DURABLE_STALE = "stale"
+
+
 @dataclass
 class Pending:
     socket: Any
@@ -33,6 +54,12 @@ class Pending:
     message: dict[str, Any] | None = None
     durable: Any = None
     release_armed: bool = False
+    accept: frozenset[str] = frozenset()
+    assigned: bool = False
+    owner: Any = None
+    stop_state: str | None = None
+    assign_done: asyncio.Event = field(default_factory=asyncio.Event)
+    stop_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def valid_subagent(agent):
@@ -95,6 +122,7 @@ class PiWorkerTransport:
         self.roots: dict[str, dict] = {}
         self.progress: dict[str, dict] = {}
         self.dispatched: set[str] = set()
+        self._settled: dict[str, Any] | None = None
 
     def attach(self, socket, *, guarded: bool = False, capabilities=None) -> bool:
         if self.socket is not None or self.pending is not None:
@@ -182,24 +210,34 @@ class PiWorkerTransport:
             self._settle_terminal(pending, result)
         elif kind == RESULT:
             status = message.get("status")
-            reason = message.get("reason")
-            if reason is not None and reason not in WORKER_FAILURE_REASONS:
-                return
-            if status == "completed":
-                if not isinstance(message.get("sha"), str) or not SHA.fullmatch(message["sha"]):
+            if status == STOPPED_CHECKPOINTED:
+                # Accept only a Stop this attempt negotiated and actually requested,
+                # and only the strict correlation+type+status shape. A list or other
+                # non-string ``reason`` must be ignored here, before any membership
+                # test that would hash it.
+                if STOP_CHECKPOINTED not in pending.accept or pending.stop_state is None:
                     return
-                if not all(isinstance(message.get(key), str) for key in ("summary", "unity")):
+                if not valid_stopped_result(message):
                     return
-            elif status == TIMEOUT_CHECKPOINTED:
-                # A confirmed, resumable timeout is a distinct result from the
-                # ordinary ``reason="timeout"`` failure and requires the Worker
-                # to advertise the matching capability.
-                if TIMEOUT_CHECKPOINTED not in self.capabilities:
+            else:
+                reason = message.get("reason")
+                if reason is not None and (type(reason) is not str or reason not in WORKER_FAILURE_REASONS):
                     return
-                if not isinstance(message.get("error"), str):
+                if status == "completed":
+                    if not isinstance(message.get("sha"), str) or not SHA.fullmatch(message["sha"]):
+                        return
+                    if not all(isinstance(message.get(key), str) for key in ("summary", "unity")):
+                        return
+                elif status == TIMEOUT_CHECKPOINTED:
+                    # A confirmed, resumable timeout is a distinct result from the
+                    # ordinary ``reason="timeout"`` failure and requires the Worker
+                    # to advertise the matching capability.
+                    if TIMEOUT_CHECKPOINTED not in self.capabilities:
+                        return
+                    if not isinstance(message.get("error"), str):
+                        return
+                elif status not in ("failed", "uncertain") or not isinstance(message.get("error"), str):
                     return
-            elif status not in ("failed", "uncertain") or not isinstance(message.get("error"), str):
-                return
             run_id = pending.ids["run_id"]
             self.active_agents.pop(run_id, None)
             self.progress.pop(run_id, None)
@@ -215,6 +253,64 @@ class PiWorkerTransport:
         pending = self.pending
         return pending is not None and pending.ids["run_id"] == run_id and not pending.abandoned
 
+    def _settled_attempt(self, run_id: str, request_id: str) -> bool:
+        settled = self._settled
+        if not settled or settled.get("run_id") not in self.dispatched:
+            self._settled = None
+            return False
+        return settled.get("run_id") == run_id and settled.get("request_id") == request_id
+
+    async def stop(self, run_id: str, request_id: str) -> str:
+        """Send at most one PI_UNITY_STOP for the current attempt.
+
+        The frame goes out only on that attempt's socket, after its ASSIGN send
+        has returned, and only when that attempt's accept negotiated
+        ``stop_checkpointed``. A repeat call does not send a second frame. An
+        already accepted terminal is not stopped again. A missing capability,
+        disconnect, or unconfirmed send returns ``uncertain`` and leaves the
+        slot reserved. Call this from another task: awaiting it inside ``run``
+        or ``reserve`` cannot be ordered after ASSIGN and returns ``uncertain``.
+        """
+        pending = self.pending
+        if (pending is None or pending.ids.get("run_id") != run_id
+                or pending.ids.get("request_id") != request_id):
+            return STOP_ALREADY_COMPLETED if self._settled_attempt(run_id, request_id) else STOP_UNCERTAIN
+        if pending.message is not None:
+            return STOP_ALREADY_COMPLETED
+        if not pending.assign_done.is_set():
+            # reserve()/run() must not await stop() on this task: ASSIGN cannot
+            # finish while this task is blocked, so fail closed instead.
+            if asyncio.current_task() is pending.owner:
+                return STOP_UNCERTAIN
+            await pending.assign_done.wait()
+        if self.pending is not pending:
+            return STOP_ALREADY_COMPLETED if self._settled_attempt(run_id, request_id) else STOP_UNCERTAIN
+        async with pending.stop_lock:
+            if pending.message is not None:
+                return STOP_ALREADY_COMPLETED
+            if pending.stop_state is not None:
+                return pending.stop_state
+            if (not pending.assigned or pending.socket is not self.socket or self.socket is None
+                    or pending.ids.get("run_id") != run_id or pending.ids.get("request_id") != request_id
+                    or STOP_CHECKPOINTED not in pending.accept):
+                return STOP_UNCERTAIN
+            frame = {**pending.ids, "type": PI_UNITY_STOP}
+            if not valid_stop(frame):
+                return STOP_UNCERTAIN
+            # Claim the single frame before the await. A cancel or a raised send
+            # is unconfirmed, so a later call must not put a second frame out.
+            pending.stop_state = STOP_UNCERTAIN
+            try:
+                await pending.socket.send_json(frame)
+            except asyncio.CancelledError:
+                # The HTTP task may be cancelled mid-send. Leave the claim as
+                # unconfirmed and let the caller mark the row and re-raise.
+                raise
+            except Exception:
+                return STOP_UNCERTAIN
+            pending.stop_state = STOP_SENT
+            return STOP_SENT
+
     def release(self, run_id: str) -> bool:
         pending = self.pending
         if pending and pending.ids["run_id"] == run_id and pending.abandoned:
@@ -224,6 +320,7 @@ class PiWorkerTransport:
 
     def _settle_terminal(self, pending: Pending, message: dict[str, Any]) -> None:
         pending.message = message
+        self._settled = pending.ids
         pending.terminal.set()
         if pending.abandoned:
             if pending.durable is not None:
@@ -233,10 +330,13 @@ class PiWorkerTransport:
 
     async def _settle_abandoned(self, pending: Pending) -> None:
         try:
-            await pending.durable(pending.message, pending.ids)
+            outcome = await pending.durable(pending.message, pending.ids)
         except Exception:
             # The terminal message is not durably stored; keep the slot reserved
             # until the operator reconciles or the socket disconnects.
+            return
+        if outcome is DURABLE_STALE:
+            # A superseded terminal must not ACK or free the slot.
             return
         try:
             await pending.socket.send_json({**pending.ids, "type": ACK})
@@ -270,25 +370,34 @@ class PiWorkerTransport:
         if self.socket is None or self.pending is not None or (guard is not None and not self.guarded):
             raise PiWorkerUnavailable("No idle Pi Unity Worker")
         socket = self.socket
-        pending = self.pending = Pending(socket, correlation(request), asyncio.get_running_loop().create_future(),
-                                         asyncio.Event())
+        pending = Pending(socket, correlation(request), asyncio.get_running_loop().create_future(),
+                          asyncio.Event(), accept=frozenset(request.get("accept") or ()))
+        pending.owner = asyncio.current_task()
         pending.durable = durable
+        self.pending = pending
         if reserve is not None:
             try:
                 await reserve(request)
             except Exception:
                 self.pending = None
+                pending.assign_done.set()
                 raise
         self.dispatched.add(run_id)
         try:
             async with asyncio.timeout(timeout):
                 await socket.send_json(request)
+                pending.assigned = True
+                pending.assign_done.set()
                 await pending.terminal.wait()
                 if pending.message is None:
                     raise PiWorkerUncertain(f"Reconcile run {run_id}, request {request['request_id']}")
                 message = pending.message
                 if durable is not None:
-                    await durable(message, pending.ids)
+                    # ``None`` (no explicit verdict) is accepted. Only a stale
+                    # verdict withholds ACK and leaves the slot reserved.
+                    if await durable(message, pending.ids) is DURABLE_STALE:
+                        raise PiWorkerStaleTerminal(
+                            f"Stale terminal for run {run_id}, request {request['request_id']}")
                     try:
                         await socket.send_json({**pending.ids, "type": ACK})
                     except (OSError, RuntimeError):
@@ -298,6 +407,7 @@ class PiWorkerTransport:
         except (TimeoutError, OSError, RuntimeError) as exc:
             raise PiWorkerUncertain(f"Reconcile run {run_id}, request {request['request_id']}") from exc
         finally:
+            pending.assign_done.set()
             self.active_agents.pop(run_id, None)
             if pending.result.done():
                 self.pending = None

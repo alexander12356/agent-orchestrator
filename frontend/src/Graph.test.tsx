@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, expect, it, vi } from 'vitest';
 import { StageBadge } from './components';
 import Graph from './Graph';
-import { PiControls, StageRun, Task } from './types';
+import { StageRun, Task } from './types';
 
 vi.mock('./Inspector', () => ({ default: () => null }));
 
@@ -810,9 +810,7 @@ it('offers resume from saved files for a verified Unity timeout checkpoint', asy
       server_agents: [], worker_agents: [], stopping: false,
       controls: {
         stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
-        // Verified timeout checkpoint kind emitted by _continue_capability; PiControlState in
-        // types.ts does not list it yet, so the literal is cast for the fixture.
-        continue: { enabled: true, kind: 'worker_timeout_resume' as unknown as PiControls['continue']['kind'], reason: null },
+        continue: { enabled: true, kind: 'worker_timeout_resume', reason: null },
         restart: { enabled: false, kind: null, reason: 'Use Continue to resume the confirmed timeout checkpoint' },
         cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },
@@ -886,7 +884,7 @@ it('keeps the generic continue control and the backend explanation for a plain U
 
   rerender(<Graph {...props} task={{ ...task, pi: { ...task.pi!, controls: {
     ...task.pi!.controls!,
-    continue: { enabled: false, kind: 'worker_timeout_resume' as unknown as PiControls['continue']['kind'],
+    continue: { enabled: false, kind: 'worker_timeout_resume',
       reason: 'Reconcile the Unity outcome via the operator resume flow' },
   } } }}/>);
   const unverified = screen.getByRole('button', { name: 'Продолжить' });
@@ -1012,9 +1010,7 @@ it('continues from saved files after a confirmed operator stop of a submitted wo
       checkpoint: 'cp-stopped', server_agents: [], worker_agents: [], stopping: false,
       controls: {
         stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
-        // Operator stop of a submitted worker continues the saved realization, so the kind
-        // is worded like the confirmed Unity timeout resume fixture above.
-        continue: { enabled: true, kind: 'worker_stop_resume' as unknown as PiControls['continue']['kind'], reason: null },
+        continue: { enabled: true, kind: 'worker_stop_resume', reason: null },
         restart: { enabled: false, kind: null, reason: 'Use Continue to resume the stopped stage' },
         cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
       },

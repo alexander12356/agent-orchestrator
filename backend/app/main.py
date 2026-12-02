@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -145,14 +145,17 @@ async def resume_pi_task(task_id: int, data: PiResume) -> dict[str, bool]:
 
 
 @app.post("/api/tasks/{task_id}/pi/control", status_code=202)
-async def control_pi_task(task_id: int, data: PiControl) -> dict[str, Any]:
+async def control_pi_task(task_id: int, data: PiControl, response: Response) -> dict[str, Any]:
     get_task(task_id)
     try:
-        return await pi_workflow.control(task_id, data.action, data.checkpoint or "")
+        result = await pi_workflow.control(task_id, data.action, data.checkpoint or "")
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     except (RepoError, TimeoutExpired) as exc:
         raise HTTPException(409, "Could not verify the remote branch for Pi control") from exc
+    if result.get("status") == "stop_requested":
+        response.status_code = 200
+    return result
 
 
 def validate_dependencies(conn: Any, task_id: int, dependencies: list[int]) -> None:
