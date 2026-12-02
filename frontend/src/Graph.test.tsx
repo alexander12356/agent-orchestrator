@@ -927,6 +927,152 @@ it('stops a Pi v2 stage and reloads after the control call', async () => {
   expect(reload).toHaveBeenCalled();
 });
 
+it('requests a stop of a running Unity worker without reporting it as already stopped', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 40, title: 'Pi v2 submitted stop', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-40', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-03T00:00:00Z',
+    pi: {
+      phase: 'submitted', route_version: 2, run_id: 'run-submitted', checkpoint: 'cp-submitted',
+      server_agents: [], worker_agents: [], stopping: false,
+      controls: {
+        stop: { enabled: true, kind: 'immediate', reason: null },
+        continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
+        restart: { enabled: false, kind: null, reason: 'Restart is not available for this phase' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
+      },
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'stop', status: 'stop_requested' }), { status: 200 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify}/>);
+
+  const stop = screen.getByRole('button', { name: 'Остановить' });
+  expect(stop).toBeEnabled();
+  fireEvent.click(stop);
+
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Остановка запрошена'));
+  expect(notify).not.toHaveBeenCalledWith('Этап остановлен');
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/40/pi/control', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ action: 'stop', checkpoint: 'cp-submitted' }),
+  }));
+  expect(reload).toHaveBeenCalled();
+});
+
+it('shows a pending stop request and keeps the stage controls locked', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 41, title: 'Pi v2 pending stop', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-41', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-03T00:00:00Z',
+    pi: {
+      phase: 'submitted', route_version: 2, run_id: 'run-pending', checkpoint: 'cp-pending',
+      server_agents: [], worker_agents: [], stopping: true,
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Остановка запрошена' },
+        continue: { enabled: false, kind: null, reason: 'Остановка запрошена' },
+        restart: { enabled: false, kind: null, reason: 'Остановка запрошена' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
+      },
+    },
+  };
+  const notify = vi.fn();
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={notify}/>);
+
+  expect(screen.getByText('Pi v2 · Остановка запрошена')).toBeInTheDocument();
+  expect(screen.queryByText('Pi v2 · Остановлено')).not.toBeInTheDocument();
+  const stop = screen.getByRole('button', { name: 'Остановить' });
+  const resume = screen.getByRole('button', { name: 'Продолжить' });
+  expect(stop).toBeDisabled();
+  expect(resume).toBeDisabled();
+  expect(stop).toHaveAttribute('title', 'Остановка запрошена');
+  expect(resume).toHaveAttribute('title', 'Остановка запрошена');
+
+  fireEvent.click(stop);
+  fireEvent.click(resume);
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it('continues from saved files after a confirmed operator stop of a submitted worker', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 42, title: 'Pi v2 stopped submitted', status: 'needs_human', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-42', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-03T00:00:00Z',
+    hold_reason: 'operator_stop',
+    pi: {
+      phase: 'stopped', held_from: 'submitted_stopped', route_version: 2, run_id: 'run-stopped',
+      checkpoint: 'cp-stopped', server_agents: [], worker_agents: [], stopping: false,
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Stop is not available for this phase' },
+        // Operator stop of a submitted worker continues the saved realization, so the kind
+        // is worded like the confirmed Unity timeout resume fixture above.
+        continue: { enabled: true, kind: 'worker_stop_resume' as unknown as PiControls['continue']['kind'], reason: null },
+        restart: { enabled: false, kind: null, reason: 'Use Continue to resume the stopped stage' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
+      },
+    },
+  };
+  const reload = vi.fn();
+  const notify = vi.fn();
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ action: 'continue', status: 'resumed' }), { status: 202 }));
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={reload} selectTask={vi.fn()} notify={notify}/>);
+
+  const reason = screen.getByRole('region', { name: 'Причина остановки' });
+  expect(within(reason).getByText('Остановлено оператором')).toBeInTheDocument();
+  expect(within(reason).getByText('operator_stop')).toBeInTheDocument();
+  expect(screen.queryByText('Тайм-аут выполнения')).not.toBeInTheDocument();
+
+  const resume = screen.getByRole('button', { name: 'Продолжить с сохранённых файлов' });
+  expect(resume).toBeEnabled();
+  fireEvent.click(resume);
+
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('Этап продолжен'));
+  expect(fetchMock).toHaveBeenCalledWith('/api/tasks/42/pi/control', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ action: 'continue', checkpoint: 'cp-stopped' }),
+  }));
+  expect(reload).toHaveBeenCalled();
+});
+
+it('keeps the Pi v2 stop control disabled without a stop capability', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const task: Task = {
+    id: 43, title: 'Pi v2 stop unavailable', status: 'pi_running', current_stage: 3, execution_mode: 'pi',
+    description: '', branch_name: 'Agent-Orchestrator/task-43', merged_to_main: false,
+    stage_agents: {}, dependencies: [], total_tokens: 0, created_at: '2026-12-03T00:00:00Z',
+    pi: {
+      phase: 'submitted', route_version: 2, run_id: 'run-unavailable', checkpoint: 'cp-unavailable',
+      server_agents: [], worker_agents: [], stopping: false,
+      controls: {
+        stop: { enabled: false, kind: null, reason: 'Остановка недоступна: воркер завершает отправку' },
+        continue: { enabled: false, kind: null, reason: 'Continue is not available for this phase' },
+        restart: { enabled: false, kind: null, reason: 'Restart is not available for this phase' },
+        cleanup: { enabled: false, kind: null, reason: 'Очистка недоступна для этой фазы' },
+      },
+    },
+  };
+  const notify = vi.fn();
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Graph task={task} tasks={[task]} agents={[]} reload={vi.fn()} selectTask={vi.fn()} notify={notify}/>);
+
+  const stop = screen.getByRole('button', { name: 'Остановить' });
+  expect(stop).toBeDisabled();
+  expect(stop).toHaveAttribute('title', 'Остановка недоступна: воркер завершает отправку');
+  fireEvent.click(stop);
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
 it('requests Pi worktree cleanup after operator confirmation', async () => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   const confirm = vi.fn(() => true);

@@ -290,16 +290,26 @@ const piPhases: Record<string, string> = {
   stopping: 'Остановка…', stopped: 'Остановлено', done: 'Черновик PR открыт',
 };
 
-// A confirmed Unity timeout checkpoint is the only continue capability that resumes an
-// already-saved realization; every other continue flow keeps the generic wording.
-const piContinueTimeoutKind = 'worker_timeout_resume';
+// Continue kinds that resume an already-saved realization (confirmed Unity timeout
+// checkpoint or an operator stop of a submitted worker); every other continue flow keeps
+// the generic wording.
+const piContinueSavedKinds = ['worker_timeout_resume', 'worker_stop_resume'];
 
 function piContinueLabel(control?: { enabled: boolean; kind?: string | null } | null) {
-  return control?.enabled && control.kind === piContinueTimeoutKind ? 'Продолжить с сохранённых файлов' : 'Продолжить';
+  return control?.enabled && control.kind && piContinueSavedKinds.includes(control.kind) ? 'Продолжить с сохранённых файлов' : 'Продолжить';
+}
+
+// A stop of a running Unity worker is only requested: the server acknowledges it and
+// confirms the stop later, so the operator must not read it as an already stopped stage.
+function piStopMessage(status: string) {
+  if (status === 'stop_requested') return 'Остановка запрошена';
+  if (status === 'deferred') return 'Остановка будет выполнена на безопасной границе';
+  return 'Этап остановлен';
 }
 
 const piStopReasonLabels: Record<string, string> = {
   timeout: 'Тайм-аут выполнения',
+  operator_stop: 'Остановлено оператором',
   provider: 'Сбой провайдера модели',
   aborted: 'Запуск прерван',
   disconnect: 'Соединение с исполнителем прервано',
@@ -430,7 +440,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
   const [continuing, setContinuing] = useState(false);
   useEffect(() => setTab('documentation'), [task.id]);
   const status = task.merged_to_main ? 'Влито в main' : task.status === 'pi_queued' && task.dependencies.some(d => !d.merged_to_main)
-    ? 'Ожидание зависимостей' : task.status === 'pi_queued' ? 'В очереди' : pi.stopping ? 'Остановка…' : piPhases[pi.phase] ?? pi.phase;
+    ? 'Ожидание зависимостей' : task.status === 'pi_queued' ? 'В очереди' : pi.stopping ? 'Остановка запрошена' : piPhases[pi.phase] ?? pi.phase;
   const prStatus = task.merged_to_main ? 'Влито в main' : pi.phase === 'done' ? 'Черновик PR открыт' : pi.phase === 'pr' ? 'Открытие черновика PR' : 'Ожидается';
   const held = ['operator', 'stopped'].includes(pi.phase) || ['needs_human', 'paused', 'error'].includes(task.status);
   const source = tab === 'documentation' ? 'server' as const : 'worker' as const;
@@ -471,7 +481,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
     try {
       const result = await piControl(task.id, action, pi.checkpoint);
       notify(action === 'stop'
-        ? result.status === 'deferred' ? 'Остановка будет выполнена на безопасной границе' : 'Этап остановлен'
+        ? piStopMessage(result.status)
         : action === 'continue' ? 'Этап продолжен'
         : action === 'restart' ? 'Этап перезапущен'
         : workerHealth?.pi_worker_online === false
