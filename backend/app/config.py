@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     auto_start: bool = True
     pi_enabled: bool = False
     pi_command: list[str] = ["pi"]
-    pi_model: str = "openai-codex/gpt-6.2-sol"
+    pi_model: str = "zai/glm-5.4"
     pi_timeout: float = 2400
     pi_unity_timeout: float = 7200
     pi_unity_overhead: float = 900

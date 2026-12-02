@@ -13,7 +13,7 @@ from pathlib import Path
 ACCOUNT = "orchestrator-pi"
 INSTALL = Path("/usr/local/libexec/orchestrator-pi")
 SOURCE = Path("/root/projects/agent-orchestrator/pi_adapter")
-MODEL = "openai-codex/gpt-6.2-sol"
+MODEL = "zai/glm-5.4"
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
