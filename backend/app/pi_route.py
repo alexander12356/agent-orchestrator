@@ -307,6 +307,7 @@ class PiWorkflow:
                     roots=self.root_view(task_id, state, run_id,
                                          server_active=row["phase"] in SESSION_PHASES,
                                          worker_active=row["phase"] == "submitted"),
+                    orchestrator_model=settings.pi_model,
                     checkpoint=self.checkpoint(row["phase"], state) if version >= 2 else None,
                     controls=self.controls(task_id, row["phase"], state, cleanup_pending=cleanup_pending,
                                            merged_to_main=merged_to_main) if version >= 2 else None,

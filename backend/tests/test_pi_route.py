@@ -367,6 +367,27 @@ def test_pi_view_exposes_route_version_and_published_qa_only(client, harness):
     assert view["answers"] == [dict(questions=["Which asset?"], answer="Use the cabin.")]
 
 
+def test_pi_view_exposes_configured_orchestrator_model(client, harness):
+    task = create(client, "Happy")
+    with connect() as conn:
+        state = json.loads(conn.execute("SELECT state FROM pi_tasks WHERE task_id=?", (task["id"],)).fetchone()[0])
+        state["pi_roots"] = {"server:other-run": {
+            "status": "completed", "model": "snapshot/model", "source": "server", "run_id": "other-run",
+        }}
+        conn.execute("UPDATE pi_tasks SET state=? WHERE task_id=?", (json.dumps(state), task["id"]))
+        view = pi_route.pi_workflow.view(conn, task["id"])
+    assert view["orchestrator_model"] == settings.pi_model
+    assert any(row["model"] == "snapshot/model" for row in view["roots"])
+    assert client.get(f"/api/tasks/{task['id']}").json()["pi"]["orchestrator_model"] == settings.pi_model
+
+    legacy = create(client, "Legacy", route_version=1)
+    with connect() as conn:
+        legacy_view = pi_route.pi_workflow.view(conn, legacy["id"])
+    assert legacy_view["route_version"] == 1
+    assert legacy_view["orchestrator_model"] == settings.pi_model
+    assert client.get(f"/api/tasks/{legacy['id']}").json()["pi"]["orchestrator_model"] == settings.pi_model
+
+
 def test_pi_view_defaults_missing_route_version_to_v1(client, harness):
     task = create(client, route_version=1)
     with connect() as conn:

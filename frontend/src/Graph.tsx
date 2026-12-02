@@ -71,7 +71,7 @@ function StageNode({ data: d, selected }: NodeProps<StageGraphNode>) {
   </div>;
 }
 
-const piRoles = ['scout', 'planner', 'worker', 'architect', 'reviewer'] as const;
+const piRoles = ['scout', 'planner', 'worker', 'architect', 'reviewer', 'worker-fast', 'auditor'] as const;
 type PiRole = typeof piRoles[number];
 const piRoleLabels: Record<PiRole, string> = {
   scout: 'Scout',
@@ -79,6 +79,8 @@ const piRoleLabels: Record<PiRole, string> = {
   worker: 'Worker',
   architect: 'Architect',
   reviewer: 'Reviewer',
+  'worker-fast': 'Worker-fast',
+  auditor: 'Auditor',
 };
 
 const piRoleStatuses: Record<string, { label: string; color: string } | undefined> = {
@@ -91,14 +93,9 @@ const piRoleStatuses: Record<string, { label: string; color: string } | undefine
   unconfirmed: { label: 'Статус не подтверждён', color: 'text-slate-500' },
 };
 
-const piRoleStatusIcons: Record<string, typeof Circle> = {
-  running: LoaderCircle,
-  completed: CheckCircle2,
-  failed: CircleAlert,
-  active: Circle,
-  idle: Circle,
-  unknown: Circle,
-  unconfirmed: Circle,
+const piNodeStatuses = {
+  running: { label: 'Работает', color: 'text-amber-300' },
+  idle: { label: 'Ожидает', color: 'text-slate-500' },
 };
 
 function piRoleOf(type?: string | null): PiRole | null {
@@ -140,17 +137,13 @@ function sumPiUsage(runs: PiSubagent[]) {
 function PiRoleCard({ role, runs, roster, active, runId }: { role: PiRole; runs: PiSubagent[]; roster: PiAgent[]; active: boolean; runId?: string | null }) {
   const sorted = sortPiRuns(runs);
   const running = sorted.some(run => piRunLive(run, active, roster, runId));
-  const latestKnown = sorted.filter((run): run is PiSubagent & { status: string } => !!run.status && !!piRoleStatuses[run.status]).at(-1);
-  const statusKey = running ? 'running'
-    : roster.length ? (latestKnown && latestKnown.status !== 'running' ? latestKnown.status : 'active')
-    : latestKnown?.status === 'running' ? 'unconfirmed'
-    : latestKnown?.status ?? (sorted.length ? 'unknown' : 'idle');
-  const status = piRoleStatuses[statusKey] ?? piRoleStatuses.unknown!;
-  const StatusIcon = piRoleStatusIcons[statusKey] ?? Circle;
+  const statusKey = running ? 'running' : 'idle';
+  const status = piNodeStatuses[statusKey];
+  const StatusIcon = running ? LoaderCircle : Circle;
   const usage = sumPiUsage(sorted);
   const estimated = !!usage && (usage.partial || usage.usage.source === 'messages');
   const latest = sorted.at(-1);
-  return <div className={`card relative flex h-full flex-col gap-2 p-3 transition ${running ? '!border-amber-400/70 ring-2 ring-amber-400/40' : statusKey === 'completed' ? '!border-emerald-700/70' : ''}`}>
+  return <div className={`card relative flex h-full flex-col gap-2 p-3 transition ${running ? '!border-amber-400/70 ring-2 ring-amber-400/40' : ''}`}>
     <div className="flex items-start justify-between gap-2">
       <span className="text-xs font-semibold text-slate-200">{piRoleLabels[role]}</span>
       <StatusIcon size={15} className={`shrink-0 ${status.color}${statusKey === 'running' ? ' motion-safe:animate-spin' : ''}`} aria-hidden="true"/>
@@ -169,26 +162,25 @@ function PiRoleCard({ role, runs, roster, active, runId }: { role: PiRole; runs:
   </div>;
 }
 
-function PiV2Tree({ runsByRole, rosterByRole, root, active, runId, source }: {
+function PiV2Tree({ runsByRole, rosterByRole, root, active, runId, source, model }: {
   runsByRole: Record<PiRole, PiSubagent[]>;
   rosterByRole: Record<PiRole, PiAgent[]>;
   root: PiRoot | null;
   active: boolean;
   runId?: string | null;
   source: 'server' | 'worker';
+  model?: string | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const roleRefs = useRef<(HTMLDivElement | null)[]>([]);
   const [paths, setPaths] = useState<string[]>([]);
   const rootRunning = root?.status === 'running';
-  const rootStatusKey = active && rootRunning ? 'running'
-    : rootRunning ? 'unconfirmed'
-    : root?.status && piRoleStatuses[root.status] ? root.status
-    : root ? 'unknown' : 'idle';
-  const rootStatus = piRoleStatuses[rootStatusKey] ?? piRoleStatuses.unknown!;
-  const RootStatusIcon = piRoleStatusIcons[rootStatusKey] ?? Circle;
-  const rootActiveRunning = rootStatusKey === 'running';
+  const rootActiveRunning = active && rootRunning;
+  const rootStatusKey = rootActiveRunning ? 'running' : 'idle';
+  const rootStatus = piNodeStatuses[rootStatusKey];
+  const RootStatusIcon = rootActiveRunning ? LoaderCircle : Circle;
+  const thinking = root?.thinking;
   const rootUsage = root?.usage ?? null;
   const rootTotal = rootUsage ? rootUsage.input + rootUsage.output + rootUsage.cache_read + rootUsage.cache_write : null;
 
@@ -229,13 +221,13 @@ function PiV2Tree({ runsByRole, rosterByRole, root, active, runId, source }: {
         <RootStatusIcon size={12} className={`shrink-0 ${rootStatus.color}${rootActiveRunning ? ' motion-safe:animate-spin' : ''}`} aria-hidden="true"/>
         <span className={rootStatus.color}>{rootStatus.label}</span>
       </div>
-      {root?.model && <div className="mt-1 truncate text-[10px] text-indigo-300" title={`Модель: ${root.model}${root.thinking ? ` · ${root.thinking}` : ''}`}>Модель: {root.model}{root.thinking ? ` · ${root.thinking}` : ''}</div>}
+      {model && <div className="mt-1 truncate text-[10px] text-indigo-300" title={`Модель: ${model}${thinking ? ` · ${thinking}` : ''}`}>Модель: {model}{thinking ? ` · ${thinking}` : ''}</div>}
       <div className="mt-1 border-t border-slate-800 pt-1 text-[10px] text-slate-400">
         {rootUsage ? <>{rootUsage.source === 'messages' ? '≥ ' : ''}{fmtTokens(rootTotal ?? 0)} tok · Вход {rootUsage.input} · Выход {rootUsage.output} · Кэш {rootUsage.cache_read}/{rootUsage.cache_write}</> : 'Собственные токены: нет данных'}
       </div>
       {rootActiveRunning && <span className="absolute -right-1.5 -top-1.5 flex h-3 w-3" aria-hidden="true"><span className="absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-70 motion-safe:animate-ping"/><span className="relative inline-flex h-3 w-3 rounded-full bg-amber-300"/></span>}
     </div>
-    <div className="relative z-10 mt-14 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+    <div className="relative z-10 mt-14 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7">
       {piRoles.map((role, index) => <div key={role} ref={el => { roleRefs.current[index] = el; }} role="treeitem" aria-level={2} aria-label={piRoleLabels[role]}><PiRoleCard role={role} runs={runsByRole[role]} roster={rosterByRole[role]} active={active} runId={runId}/></div>)}
     </div>
   </div>;
@@ -264,7 +256,7 @@ function PiRunHistory({ runs, roots = [], roster = [], active, runId, source }: 
   }));
   const sorted = sortPiRuns([...rootRuns, ...runs]);
   if (!sorted.length) return <p className="px-4 py-3 text-[11px] text-slate-600">Телеметрия по источнику {source === 'server' ? 'Server' : 'Unity Worker'} отсутствует</p>;
-  return <ol className="scrollbar max-h-44 space-y-2 overflow-y-auto px-4 pb-3">
+  return <ol className="space-y-2 px-4 pb-3">
     {sorted.map((run, index) => {
       const role = piRoleOf(run.type);
       const statusKey = run.status === 'running' && !piRunLive(run, active, roster, runId) ? 'unconfirmed' : run.status ?? '';
@@ -455,6 +447,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
     }
     return sorted.at(-1) ?? null;
   }, [sourceRoots, source, pi.run_id]);
+  const rootModel = root?.model?.trim() || (source === 'server' ? pi.orchestrator_model?.trim() || null : null);
   const runsByRole = useMemo(() => {
     const map = Object.fromEntries(piRoles.map(role => [role, [] as PiSubagent[]])) as Record<PiRole, PiSubagent[]>;
     for (const run of sourceRuns) {
@@ -514,7 +507,7 @@ function PiV2Graph({ task, pi, reload, notify, workerHealth }: { task: Task; pi:
       {held && <PiStopReason reason={task.hold_reason}/>}
       {piReconcileVisible(pi) && <PiReconcileWorker task={task} pi={pi} reload={reload} notify={notify} workerOnline={workerHealth?.pi_worker_online}/>}
       <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
-        <PiV2Tree runsByRole={runsByRole} rosterByRole={rosterByRole} root={root} active={activeSource} runId={pi.run_id} source={source}/>
+        <PiV2Tree runsByRole={runsByRole} rosterByRole={rosterByRole} root={root} active={activeSource} runId={pi.run_id} source={source} model={rootModel}/>
         <section className="border-t border-slate-800">
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-1 pt-3">
             <h2 className="text-[10px] uppercase tracking-widest text-indigo-400">История запусков · {source === 'server' ? 'Server' : 'Unity Worker'}</h2>
