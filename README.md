@@ -184,8 +184,14 @@ bash scripts/install-pi-agent-profiles.sh
 `/var/lib/orchestrator-pi/.pi/agent/agents/`, чтобы Pi v2 запускал custom-роли
 scout/planner/architect/auditor/reviewer/worker вместо встроенных Explore/Plan.
 Он перезаписывает только одноимённые профили и не трогает auth/settings/secrets.
-Модели DeepSeek (`scout`, `worker`) требуют настроенного `~/.dsh/.env` у
-runtime-пользователя; при его отсутствии эти роли не запустятся, ключи не копируются.
+Источник истины по моделям — frontmatter `model:` в `.pi/agents/*.md`: `architect` —
+`openai-codex/gpt-6.2-astra`; `planner`, `auditor`, `reviewer` —
+`openai-codex/gpt-6.2-sol`; `worker` — `xai/grok-4.7`; `worker-fast`, `scout` —
+`deepseek/deepseek-flash`. Скрипт установки сверяет эти пины с
+`models-store.json` рантайма и печатает WARNING (с `--strict` — падает), если
+провайдер или модель недоступны: иначе pi-subagents молча берёт модель родителя.
+DeepSeek-роли требуют настроенного `~/.dsh/.env` у runtime-пользователя; при его
+отсутствии они не запустятся, ключи не копируются.
 
 В staging задайте `ORCHESTRATOR_PI_COMMAND=["/usr/local/libexec/orchestrator-pi/launch"]`
 и оставьте `ORCHESTRATOR_PI_ENABLED=false`. Из того же checkout запустите
